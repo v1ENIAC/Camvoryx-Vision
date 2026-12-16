@@ -105,13 +105,19 @@ final class VisionStore {
         final String facing;
         final boolean mic;
         final boolean slow;
+        final boolean batterySaver;
         final List<Level> levels = new ArrayList<>();
         final JSONArray rows = new JSONArray();
 
         Config(JSONObject input) {
+            this(input, false);
+        }
+
+        Config(JSONObject input, boolean defaultBatterySaver) {
             facing = "front".equals(input.optString("camera")) ? "front" : "back";
             mic = input.optBoolean("mic", false);
             slow = "slow".equals(input.optString("profile"));
+            batterySaver = input.optBoolean("batterySaver", defaultBatterySaver);
             JSONArray inputRows = input.optJSONArray("levels");
             for (int i = 0; i < RESOLUTIONS.length; i++) {
                 JSONObject row = inputRows == null ? null : inputRows.optJSONObject(i);
@@ -122,6 +128,11 @@ final class VisionStore {
             }
         }
 
-        JSONObject toJson() { return json("camera", facing, "mic", mic, "profile", slow ? "slow" : "normal", "levels", rows); }
+        JSONObject toJson() { return toJson(batterySaver); }
+
+        JSONObject toJson(boolean batterySaver) {
+            return json("camera", facing, "mic", mic, "profile", slow ? "slow" : "normal",
+                    "batterySaver", batterySaver, "levels", rows);
+        }
     }
 }

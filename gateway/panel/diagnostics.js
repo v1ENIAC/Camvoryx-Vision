@@ -53,6 +53,11 @@ function createControls(deviceId) {
     toggle.type = 'button';
     heading.append(node('h3', 'Yayın ayarları'), toggle);
     const stateText = node('p');
+    const power = node('button');
+    power.type = 'button';
+    power.textContent = 'Pil Tasarrufu Modu';
+    power.setAttribute('aria-pressed', 'false');
+    power.className = 'battery-saver';
     const form = node('form');
     form.className = 'publisher-form';
     const fields = node('fieldset');
@@ -95,7 +100,7 @@ function createControls(deviceId) {
     form.append(fields);
     const feedback = node('p');
     feedback.setAttribute('role', 'status');
-    section.append(heading, stateText, form, feedback);
+    section.append(heading, stateText, power, form, feedback);
     let state;
     let available = false;
     let dirty = false;
@@ -115,11 +120,17 @@ function createControls(deviceId) {
         available = online && Boolean(next);
         if (!busy || !available) state = next;
         toggle.hidden = form.hidden = !available;
+        power.hidden = !available;
         if (!available) {
             stateText.textContent = online ? 'Uzaktan kontrol için Vision’ı güncelle.' : 'Vision bağlanınca yayın ayarları kullanılabilir.';
             return;
         }
         toggle.disabled = fields.disabled = busy;
+        const saving = state.config.batterySaver;
+        power.disabled = busy || typeof saving !== 'boolean';
+        power.setAttribute('aria-pressed', saving === true);
+        power.textContent = typeof saving === 'boolean' ? 'Pil Tasarrufu Modu · ' + (saving ? 'Açık' : 'Kapalı')
+            : 'Pil Tasarrufu Modu · Vision güncellemesi gerekli';
         toggle.textContent = state.publishing ? 'Yayını duraklat' : 'Yayına izin ver';
         stateText.textContent = state.publishing ? 'Vision izleyici bağlandığında kamerayı açar.' : 'Yayın duraklatıldı. Vision Ubuntu’ya bağlı.';
         camera.input.options[0].disabled = state.back === 0;
@@ -148,6 +159,7 @@ function createControls(deviceId) {
             state = result.control;
             if (command.config) dirty = false;
             feedback.textContent = command.config ? 'Vision ayarları uygulandı.'
+                : typeof command.batterySaver === 'boolean' ? (state.config.batterySaver ? 'Pil Tasarrufu Modu açıldı.' : 'Pil Tasarrufu Modu kapatıldı.')
                 : state.publishing ? 'Yayına izin verildi.' : 'Yayın duraklatıldı.';
         } catch (error) {
             feedback.textContent = error.message;
@@ -172,6 +184,7 @@ function createControls(deviceId) {
             })) } });
     });
     toggle.addEventListener('click', () => send({ publishing: !state.publishing }));
+    power.addEventListener('click', () => send({ batterySaver: !state.config.batterySaver }));
     return { section, sync };
 }
 

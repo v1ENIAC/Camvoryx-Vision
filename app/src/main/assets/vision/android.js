@@ -17,12 +17,17 @@ function settings() {
         camera: state.selectedCamera,
         mic: state.micEnabled,
         profile: state.connectionProfile,
+        batterySaver: byId('batterySaver').checked,
         name: field('deviceNameInput').trim(),
         levels: [...state.sdResolutions, ...state.hdResolutions].map(({ enabled, fps }) => ({ enabled, fps }))
     };
 }
 
 function saveSettings() { if (state.isAuthenticated) native('save', settings()); }
+
+byId('batterySaver').addEventListener('change', event => {
+    if (state.isAuthenticated) native('batterySaver', { enabled: event.target.checked });
+});
 
 function handleAuthSubmit(event) {
     event.preventDefault();
@@ -85,6 +90,7 @@ stepFps = (group, index, delta) => {
 };
 
 function restoreSettings(config) {
+    byId('batterySaver').checked = config.batterySaver === true;
     const rows = [...state.sdResolutions, ...state.hdResolutions];
     (config.levels || []).slice(0, rows.length).forEach((row, index) => {
         rows[index].enabled = row.enabled === true;

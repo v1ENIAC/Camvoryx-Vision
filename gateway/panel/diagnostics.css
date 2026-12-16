@@ -24,6 +24,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #0d1420; borde
 .publisher-settings { margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid #29364a; }
 .publisher-settings h3 { margin: 0; font-size: 1.05rem; }
 .publisher-form { max-width: none; border: 0; padding: .55rem 0 0; }
+.battery-saver[aria-pressed="true"] { background: #174638; border-color: #54b99a; }
 .publisher-form fieldset { min-inline-size: 0; }
 .publisher-form > fieldset { border: 0; margin: 0; padding: 0; }
 .publisher-options { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }

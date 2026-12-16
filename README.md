@@ -32,6 +32,8 @@ Yapılandırılmış tanılama hesabıyla panelden Vision cihazının RAM ölç�
 
 **Yayını duraklat** izleyicileri ayırır ve Vision’ı Ubuntu’ya bağlı tutar. **Yayına izin ver** cihazı yeniden izlenebilir yapar. Kamera, bir izleyici bağlandığında açılır.
 
+**Pil Tasarrufu Modu** Vision 0.2.10’dan itibaren uygulamanın Ayarlar sekmesinden veya tanılama panelinden açılıp kapatılabilir. Açıkken SD en fazla 8 FPS, HD en fazla 6 FPS kullanır. HD, seçili kademeler uygunsa 720p ile sınırlanır. Yalnızca 720p üzeri HD kademeleri seçiliyse bunların en düşüğü kullanılır. Mod açıkken kalite ayarları saklanır ve kapatıldığında normal yayın sınırları yeniden uygulanır.
+
 ## GitHub güncellemesi
 
 Vision, `v1ENIAC/Camvoryx-Vision` deposundaki son kararlı GitHub Release’i kullanır. Sürüme imzalı Vision APK’sı ve `vision-update.json` yüklenir. Manifest `packageName`, artan `versionCode`, `versionName`, doğrudan GitHub `apkUrl` ve `sha256` alanlarını içerir. Uygulama paketi indirdikten sonra özeti, paket kimliğini, sürüm numarasını ve imzayı denetler.

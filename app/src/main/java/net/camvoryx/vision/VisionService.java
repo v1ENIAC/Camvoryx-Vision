@@ -37,6 +37,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     static final String STOP = "net.camvoryx.vision.STOP";
     static final String RESUME = "net.camvoryx.vision.RESUME";
     static final String SETTINGS = "net.camvoryx.vision.SETTINGS";
+    static final String BATTERY_SAVER = "net.camvoryx.vision.BATTERY_SAVER";
     static final String STATE = "net.camvoryx.vision.STATE";
     static JSONObject current = VisionStore.json("status", "off", "viewers", 0);
     private static final String CHANNEL = "vision.ready";
@@ -119,10 +120,14 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                 publishControlState("", "");
             } else if (intent != null && SETTINGS.equals(intent.getAction())) {
                 try {
-                    applyControl("", VisionStore.json("config", new JSONObject(intent.getStringExtra("config"))));
+                    JSONObject input = new JSONObject(intent.getStringExtra("config"));
+                    input.remove("batterySaver");
+                    applyControl("", VisionStore.json("config", input));
                 } catch (org.json.JSONException malformed) {
                     VisionStore.log("Yayın ayarları okunamadı.");
                 }
+            } else if (intent != null && BATTERY_SAVER.equals(intent.getAction())) {
+                applyControl("", VisionStore.json("batterySaver", intent.getBooleanExtra("enabled", false)));
             }
             return START_STICKY;
         }
@@ -301,8 +306,10 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         JSONObject input = event.optJSONObject("config");
         if (event.opt("publishing") instanceof Boolean enabled) {
             setPublishing(enabled);
+        } else if (event.opt("batterySaver") instanceof Boolean enabled) {
+            if (config.batterySaver != enabled) saveConfig(new VisionStore.Config(config.toJson(enabled)));
         } else if (input != null) {
-            VisionStore.Config next = new VisionStore.Config(input);
+            VisionStore.Config next = new VisionStore.Config(input, config.batterySaver);
             FullFrameCamera.Lens selected = "front".equals(next.facing) ? front : back;
             boolean mediaChanged = !config.facing.equals(next.facing) || config.mic != next.mic;
             if (selected == null || next.levels.stream().noneMatch(level -> level.height() <= selected.maxHeight())) {
@@ -313,11 +320,8 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                 error = "Kamera veya mikrofonu değiştirmek için yayını duraklat ve birkaç saniye sonra tekrar dene.";
             } else {
                 if (mediaChanged) closePublisher();
-                config = next;
                 lens = selected;
-                if (publisher != null) publisher.updateQuality(next);
-                store.prefs.edit().putString("config", next.toJson().toString()).apply();
-                sendBroadcast(new Intent(STATE).setPackage(getPackageName()).putExtra("remoteConfig", next.toJson().toString()));
+                saveConfig(next);
             }
         }
         publishControlState(id, error);
@@ -325,6 +329,14 @@ public final class VisionService extends Service implements RtcPublisher.Signals
             sendBroadcast(new Intent(STATE).setPackage(getPackageName())
                     .putExtra("remoteConfig", config.toJson().toString()).putExtra("configError", error));
         }
+    }
+
+    private void saveConfig(VisionStore.Config next) {
+        config = next;
+        if (publisher != null) publisher.updateQuality(next);
+        String saved = next.toJson().toString();
+        store.prefs.edit().putString("config", saved).apply();
+        sendBroadcast(new Intent(STATE).setPackage(getPackageName()).putExtra("remoteConfig", saved));
     }
 
     private void closePublisher() {

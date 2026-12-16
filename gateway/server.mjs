@@ -225,9 +225,15 @@ async function diagnosticsControl(req, res, account) {
     }
     const config = publisherConfig(input.config);
     const hasPublishing = typeof input.publishing === 'boolean';
-    if (hasPublishing === Boolean(config) || config && !config.levels.some(level => level.enabled)) {
+    const hasBatterySaver = typeof input.batterySaver === 'boolean';
+    if ([hasPublishing, hasBatterySaver, Boolean(config)].filter(Boolean).length !== 1
+        || config && !config.levels.some(level => level.enabled)) {
         return response(res, 400, { error: 'Yayın ayarlarını ve seçili çözünürlükleri kontrol et.' });
     }
+    if (hasBatterySaver && typeof socket.controlState.config.batterySaver !== 'boolean') {
+        return response(res, 409, { error: 'Pil Tasarrufu Modu için Vision’ı güncelle.' });
+    }
+    const command = config ? { config } : hasBatterySaver ? { batterySaver: input.batterySaver } : { publishing: input.publishing };
     if (socket.pendingControl) return response(res, 429, { error: 'Önceki yayın komutu işleniyor.' });
     const result = await new Promise(resolve => {
         const id = randomUUID();
@@ -237,10 +243,13 @@ async function diagnosticsControl(req, res, account) {
             socket.pendingControl = null;
             resolve(value);
         } };
-        send(socket, { type: 'diagnostics-control', id, ...(hasPublishing ? { publishing: input.publishing } : { config }) });
+        send(socket, { type: 'diagnostics-control', id, ...command });
     });
     if (!result) return response(res, 504, { error: 'Vision komutu doğrulamadı. Cihaz durumunu yeniden kontrol et.' });
     if (result.error) return response(res, 409, { error: result.error });
+    if (hasBatterySaver && result.state.config.batterySaver !== input.batterySaver) {
+        return response(res, 409, { error: 'Vision pil tasarrufu değişikliğini doğrulamadı.' });
+    }
     return response(res, 200, { control: result.state });
 }
 
@@ -290,6 +299,7 @@ function handleMessage(socket, msg) {
         const validHeight = value => Number.isSafeInteger(value) && value >= 0 && value <= 16384;
         if (!config || typeof msg.publishing !== 'boolean' || typeof msg.micAvailable !== 'boolean'
             || !validHeight(msg.front) || !validHeight(msg.back)) return;
+        if (typeof msg.config.batterySaver === 'boolean') config.batterySaver = msg.config.batterySaver;
         const state = { config, publishing: msg.publishing, micAvailable: msg.micAvailable, front: msg.front, back: msg.back };
         socket.controlState = state;
         if (socket.ready !== state.publishing) {

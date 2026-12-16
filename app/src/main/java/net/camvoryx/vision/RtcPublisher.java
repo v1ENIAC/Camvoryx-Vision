@@ -142,9 +142,12 @@ final class RtcPublisher {
         boolean hd = "hd".equals(quality);
         List<VisionStore.Level> levels = new ArrayList<>();
         for (VisionStore.Level level : config.levels) {
-            if ((level.height() >= 720) == hd && level.height() <= lens.maxHeight()) levels.add(level);
+            if ((level.height() >= 720) == hd && level.height() <= lens.maxHeight()) {
+                int fps = config.batterySaver ? Math.min(level.fps(), hd ? 6 : 8) : level.fps();
+                levels.add(new VisionStore.Level(level.height(), fps));
+            }
         }
-        if (!levels.isEmpty() && (memoryPressure || lowRamDevice)) {
+        if (!levels.isEmpty() && (memoryPressure || lowRamDevice || config.batterySaver)) {
             int ceiling = memoryPressure ? levels.get(0).height() : Math.max(levels.get(0).height(), hd ? 720 : 480);
             levels.removeIf(level -> level.height() > ceiling);
         }

@@ -206,6 +206,19 @@ public final class MainActivity extends Activity {
             }
             case "start" -> startPublisher(input, false);
             case "resume" -> startService(new Intent(this, VisionService.class).setAction(VisionService.RESUME));
+            case "batterySaver" -> {
+                boolean enabled = input.optBoolean("enabled");
+                if ("off".equals(VisionService.current.optString("status"))) {
+                    try {
+                        JSONObject saved = new JSONObject(store.prefs.getString("config", "{}"));
+                        saved.put("batterySaver", enabled);
+                        store.prefs.edit().putString("config", saved.toString()).apply();
+                        event("publishConfig", saved);
+                    } catch (org.json.JSONException ignored) { }
+                } else {
+                    startService(new Intent(this, VisionService.class).setAction(VisionService.BATTERY_SAVER).putExtra("enabled", enabled));
+                }
+            }
             case "stop" -> {
                 store.prefs.edit().putBoolean("armed", false).apply();
                 startService(new Intent(this, VisionService.class).setAction(VisionService.STOP));
