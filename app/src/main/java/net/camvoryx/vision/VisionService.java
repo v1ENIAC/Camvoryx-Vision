@@ -260,6 +260,13 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         else streamWakeLock.release();
     }
 
+    @Override @SuppressWarnings("deprecation") public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (publisher != null && level >= TRIM_MEMORY_RUNNING_LOW && level <= TRIM_MEMORY_RUNNING_CRITICAL) {
+            publisher.reduceForMemoryPressure();
+        }
+    }
+
     @Override public void onDestroy() {
         boolean wasRunning = running;
         running = false;

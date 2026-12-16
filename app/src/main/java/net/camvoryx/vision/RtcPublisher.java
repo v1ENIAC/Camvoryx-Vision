@@ -1,5 +1,6 @@
 package net.camvoryx.vision;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.hardware.camera2.CameraCharacteristics;
 import android.media.AudioDeviceInfo;
@@ -52,6 +53,9 @@ final class RtcPublisher {
     private final Signals signals;
     private final VisionStore.Config config;
     private final FullFrameCamera.Lens lens;
+    private final ActivityManager memoryManager;
+    private final ActivityManager.MemoryInfo memoryInfo = new ActivityManager.MemoryInfo();
+    private final boolean lowRamDevice;
     private final Map<String, Peer> peers = new HashMap<>();
     private EglBase egl;
     private PeerConnectionFactory factory;
@@ -66,6 +70,8 @@ final class RtcPublisher {
     private final Runnable reduceCapture = () -> updateCapture(true);
     private boolean cameraClosing;
     private boolean retired;
+    private boolean memoryPressure;
+    private long nextMemoryCheck;
     private int thermal;
     private boolean speakerActive;
     private int previousAudioMode;
@@ -79,6 +85,8 @@ final class RtcPublisher {
         this.config = config;
         this.lens = lens;
         this.signals = signals;
+        memoryManager = context.getSystemService(ActivityManager.class);
+        lowRamDevice = memoryManager != null && memoryManager.isLowRamDevice();
     }
 
     private void initialize() {
@@ -103,6 +111,7 @@ final class RtcPublisher {
 
     void open(String id, String quality) {
         if (retired || peers.containsKey(id) || peers.size() >= 4) return;
+        checkMemory();
         String group = "hd".equals(quality) ? "hd" : "sd";
         List<VisionStore.Level> levels = ladder(group);
         if (levels.isEmpty()) {
@@ -123,7 +132,32 @@ final class RtcPublisher {
         for (VisionStore.Level level : config.levels) {
             if ((level.height() >= 720) == hd && level.height() <= lens.maxHeight()) levels.add(level);
         }
+        if (!levels.isEmpty() && (memoryPressure || lowRamDevice)) {
+            int ceiling = memoryPressure ? levels.get(0).height() : Math.max(levels.get(0).height(), hd ? 720 : 480);
+            levels.removeIf(level -> level.height() > ceiling);
+        }
         return levels;
+    }
+
+    private void checkMemory() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (memoryManager == null || memoryPressure || now < nextMemoryCheck) return;
+        nextMemoryCheck = now + 8000;
+        memoryManager.getMemoryInfo(memoryInfo);
+        if (memoryInfo.lowMemory) reduceForMemoryPressure();
+    }
+
+    void reduceForMemoryPressure() {
+        if (retired || memoryPressure) return;
+        memoryPressure = true;
+        for (Peer peer : peers.values()) {
+            peer.levels = ladder(peer.quality);
+            peer.index = 0;
+            peer.stable = 0;
+            peer.congested = 0;
+        }
+        VisionStore.log("Sistem belleği azalıyor. Yayın seçili en düşük profillere indirildi.");
+        updateCapture();
     }
 
     private int startingLevel(List<VisionStore.Level> levels, String group) {
@@ -371,7 +405,7 @@ final class RtcPublisher {
             VisionStore.log("İlk izleyici bağlandı. Kamera açılıyor.");
         }
         if (captureSize != null && FullFrameCamera.shortEdge(requestedSize) < FullFrameCamera.shortEdge(captureSize)
-                && thermal < PowerManager.THERMAL_STATUS_SEVERE && !downshiftReady) {
+                && !memoryPressure && !lowRamDevice && thermal < PowerManager.THERMAL_STATUS_SEVERE && !downshiftReady) {
             if (!requestedSize.equals(pendingCaptureSize)) {
                 cancelCaptureReduction();
                 pendingCaptureSize = requestedSize;
@@ -449,6 +483,7 @@ final class RtcPublisher {
 
     private void qualityCheck(Peer peer, int ticket) {
         if (!peer.connected || retired || peers.get(peer.id) != peer || peer.statsTicket != ticket) return;
+        checkMemory();
         peer.connection.getStats(report -> {
             Map<String, RTCStats> stats = report.getStatsMap();
             RTCStats pair = null;
@@ -505,7 +540,11 @@ final class RtcPublisher {
         if (peer.ambient != null) peer.ambient.dispose();
         audio();
         updateCapture();
-        if (peers.isEmpty() && !cameraClosing) releaseFactory();
+        if (peers.isEmpty()) {
+            memoryPressure = false;
+            nextMemoryCheck = 0;
+            if (!cameraClosing) releaseFactory();
+        }
     }
 
     void shutdown() {
