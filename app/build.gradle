@@ -12,8 +12,8 @@ android {
         applicationId 'io.github.v1eniac.camvoryx.vision'
         minSdk 30
         targetSdk 35
-        versionCode providers.gradleProperty('camvoryxVersionCode').orElse('8').get().toInteger()
-        versionName providers.gradleProperty('camvoryxVersionName').orElse('0.2.6').get()
+        versionCode providers.gradleProperty('camvoryxVersionCode').orElse('9').get().toInteger()
+        versionName providers.gradleProperty('camvoryxVersionName').orElse('0.2.7').get()
         buildConfigField 'String', 'GATEWAY', '"' + gateway + '"'
         ndk {
             abiFilters.addAll(providers.gradleProperty('camvoryxPhoneApk').isPresent()

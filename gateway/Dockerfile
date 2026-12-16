@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --omit=optional --ignore-scripts && mkdir /app/data && chown node:node /app/data
 COPY server.mjs reports.mjs ./
+COPY panel ./panel
 USER node
 ENV HOST=0.0.0.0 CAMVORYX_DB=/app/data/accounts.sqlite
 EXPOSE 18741

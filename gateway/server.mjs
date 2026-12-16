@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, scrypt as derive, timingSafeEqual } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,6 +20,8 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS account (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, salt BLOB NOT NULL, password BLOB NOT NULL);
   CREATE TABLE IF NOT EXISTS device (account TEXT REFERENCES account(id), id TEXT, name TEXT NOT NULL, role TEXT NOT NULL,
     token TEXT UNIQUE, PRIMARY KEY (account,id));
+  CREATE TABLE IF NOT EXISTS diagnostic_sample (account TEXT NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (account,device));
 `);
 
 const accounts = db.prepare('SELECT * FROM account WHERE username=?');
@@ -31,6 +33,18 @@ const remove = db.prepare('DELETE FROM device WHERE account=? AND id=? AND token
 const byDevice = new Map();
 const pairs = new Map();
 const authAttempts = new Map();
+const diagnosticsSessions = new Map();
+const diagnosticsPath = prefix + '/diagnostics';
+const panelFiles = new Map([
+    [diagnosticsPath, ['text/html; charset=utf-8', 'diagnostics.html']],
+    [diagnosticsPath + '.css', ['text/css; charset=utf-8', 'diagnostics.css']],
+    [diagnosticsPath + '.js', ['text/javascript; charset=utf-8', 'diagnostics.js']]
+].map(([path, [type, name]]) => [path, { type, content: readFileSync(new URL('panel/' + name, import.meta.url)) }]));
+const savedReport = reportOwner && db.prepare(
+    'SELECT queued, body FROM report_outbox WHERE account=? AND device=? ORDER BY queued DESC LIMIT 1');
+const storedSample = db.prepare('SELECT payload FROM diagnostic_sample WHERE account=? AND device=?');
+const saveSample = db.prepare(`INSERT INTO diagnostic_sample VALUES (?,?,?)
+    ON CONFLICT(account,device) DO UPDATE SET payload=excluded.payload`);
 let pendingAuthentication = 0;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const deviceKey = (account, id) => account + '/' + id;
@@ -69,6 +83,12 @@ function attemptAllowed(req, username) {
     return ++entry.count <= 12;
 }
 
+async function passwordKey(password, salt) {
+    pendingAuthentication++;
+    try { return await scrypt(password, salt, 32); }
+    finally { pendingAuthentication--; }
+}
+
 async function signIn(req, res, create) {
     const data = await requestBody(req);
     const username = typeof data.username === 'string' ? data.username.trim().toLowerCase() : '';
@@ -84,10 +104,7 @@ async function signIn(req, res, create) {
     let account = accounts.get(username);
     const salt = account?.salt || randomBytes(16);
     if (pendingAuthentication >= 8) return response(res, 429, { error: 'Sunucu yoğun. Biraz sonra tekrar deneyin.' });
-    pendingAuthentication++;
-    let key;
-    try { key = await scrypt(password, salt, 32); }
-    finally { pendingAuthentication--; }
+    const key = await passwordKey(password, salt);
     if (create) {
         if (accounts.get(username)) return response(res, 409, { error: 'Bu kullanıcı adı kullanımda.' });
         account = { id: randomUUID() };
@@ -104,6 +121,82 @@ async function signIn(req, res, create) {
     byDevice.get(deviceKey(account.id, id))?.terminate();
     presence(account.id);
     response(res, create ? 201 : 200, { username, name, token, deviceId: id, deviceCount: devices.all(account.id).length });
+}
+
+function diagnosticsToken(req) {
+    return /(?:^|;\s*)camvoryx_diagnostics=([A-Za-z0-9_-]{43})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
+}
+
+function diagnosticsCookie(res, token, age) {
+    res.setHeader('Set-Cookie', 'camvoryx_diagnostics=' + token + '; Path=' + diagnosticsPath
+        + '; Max-Age=' + age + '; HttpOnly; Secure; SameSite=Strict');
+}
+
+async function diagnosticsLogin(req, res) {
+    if (!reportOwner) return response(res, 503, { error: 'Tanılama hesabı yapılandırılmamış.' });
+    const input = await requestBody(req);
+    const username = typeof input?.username === 'string' ? input.username.trim().toLowerCase() : '';
+    const password = input?.password;
+    if (username !== reportOwner || typeof password !== 'string' || password.length < 8 || password.length > 128) {
+        return response(res, 401, { error: 'Tanılama hesabı veya şifre hatalı.' });
+    }
+    if (!attemptAllowed(req, username) || pendingAuthentication >= 8) {
+        return response(res, 429, { error: 'Çok fazla deneme. Biraz sonra tekrar deneyin.' });
+    }
+    const record = accounts.get(username);
+    const key = await passwordKey(password, record?.salt || randomBytes(16));
+    if (!record || !timingSafeEqual(Buffer.from(record.password), key)) {
+        return response(res, 401, { error: 'Tanılama hesabı veya şifre hatalı.' });
+    }
+    diagnosticsSessions.delete(diagnosticsToken(req));
+    if (diagnosticsSessions.size >= 12) diagnosticsSessions.delete(diagnosticsSessions.keys().next().value);
+    const token = randomBytes(32).toString('base64url');
+    diagnosticsSessions.set(token, { account: record.id, expires: Date.now() + 3600_000 });
+    diagnosticsCookie(res, token, 3600);
+    response(res, 200, { ok: true });
+}
+
+function diagnosticsStatus(account) {
+    return devices.all(account).filter(device => device.role === 'vision').map(device => {
+        const socket = byDevice.get(deviceKey(account, device.id));
+        const now = Date.now();
+        if (socket?.supportsDiagnostics && socket.ready && now - (socket.lastMemoryRequest || 0) >= 4500) {
+            socket.lastMemoryRequest = now;
+            send(socket, { type: 'diagnostics-memory' });
+        }
+        return { id: device.id, name: device.name, online: socket?.ready === true,
+            supported: socket?.supportsDiagnostics === true,
+            memory: socket?.memorySample || JSON.parse(storedSample.get(account, device.id)?.payload || 'null') };
+    });
+}
+
+async function diagnosticsLog(req, res, account) {
+    const input = await requestBody(req);
+    const id = input?.deviceId;
+    if (typeof id !== 'string' || !uuid.test(id) || !devices.all(account).some(device => device.id === id && device.role === 'vision')) {
+        return response(res, 404, { error: 'Yayıncı bulunamadı.' });
+    }
+    const socket = byDevice.get(deviceKey(account, id));
+    if (socket?.ready && socket.supportsDiagnostics) {
+        if (socket.pendingDiagnosticLog) return response(res, 429, { error: 'Önceki log isteği işleniyor.' });
+        const live = await new Promise(resolve => {
+            const requestId = randomUUID();
+            const timer = setTimeout(() => {
+                socket.pendingDiagnosticLog = null;
+                resolve(null);
+            }, 6500);
+            socket.pendingDiagnosticLog = { id: requestId, complete: value => {
+                clearTimeout(timer);
+                socket.pendingDiagnosticLog = null;
+                resolve(value);
+            } };
+            send(socket, { type: 'diagnostics-log', id: requestId });
+        });
+        if (live) return response(res, 200, { log: live, at: Date.now(), source: 'live' });
+    }
+    const stored = savedReport?.get(account, id);
+    if (stored) return response(res, 200, { log: JSON.parse(stored.body).log, at: stored.queued, source: 'report' });
+    response(res, 404, { error: 'Bu cihazdan alınabilecek bir log bulunamadı.' });
 }
 
 function send(socket, message) {
@@ -138,11 +231,32 @@ function handleMessage(socket, msg) {
     const { account, role } = socket.device;
     if (role === 'vision' && msg.type === 'ready') {
         socket.ready = true;
+        socket.supportsDiagnostics = msg.diagnostics === true;
         if (typeof msg.name === 'string' && msg.name.trim()) {
             db.prepare('UPDATE device SET name=? WHERE account=? AND id=?').run(msg.name.trim().slice(0, 60), account, socket.device.id);
         }
         presence(account);
         return send(socket, { type: 'ready' });
+    }
+    if (role === 'vision' && msg.type === 'diagnostics-memory' && socket.supportsDiagnostics) {
+        const { totalKiB, availableKiB, visionKiB, nativeKiB, viewers, lowMemory } = msg;
+        const valid = value => Number.isSafeInteger(value) && value >= 0 && value <= 134217728;
+        if (!socket.lastMemoryRequest || Date.now() - socket.lastMemoryRequest > 12000) return;
+        if (socket.memorySample?.at >= socket.lastMemoryRequest) return;
+        if (![totalKiB, availableKiB, visionKiB, nativeKiB].every(valid) || totalKiB === 0 || availableKiB > totalKiB
+                || !Number.isInteger(viewers) || viewers < 0 || viewers > 4 || typeof lowMemory !== 'boolean') return;
+        const now = Date.now();
+        const peakKiB = Math.max(visionKiB, socket.memorySample?.peakKiB || 0);
+        socket.memorySample = { totalKiB, availableKiB, visionKiB, nativeKiB, peakKiB, viewers, lowMemory, at: now };
+        if (now - (socket.lastMemorySave || 0) >= 15000) {
+            saveSample.run(account, socket.device.id, JSON.stringify(socket.memorySample));
+            socket.lastMemorySave = now;
+        }
+        return;
+    }
+    if (role === 'vision' && msg.type === 'diagnostics-log' && socket.pendingDiagnosticLog && socket.pendingDiagnosticLog.id === msg.id) {
+        if (typeof msg.log === 'string' && msg.log.length > 0 && msg.log.length <= 6500) socket.pendingDiagnosticLog.complete(msg.log);
+        return;
     }
     if (role === 'vision' && msg.type === 'battery') {
         const { percent, charging } = msg;
@@ -186,6 +300,27 @@ function handleMessage(socket, msg) {
 const server = createServer(async (req, res) => {
     const pathname = new URL(req.url, 'http://localhost').pathname;
     try {
+        const asset = panelFiles.get(pathname);
+        if (req.method === 'GET' && asset) {
+            res.writeHead(200, { 'Content-Type': asset.type, 'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
+            return res.end(asset.content);
+        }
+        if (pathname === diagnosticsPath + '/login' && req.method === 'POST') return await diagnosticsLogin(req, res);
+        if (pathname.startsWith(diagnosticsPath + '/')) {
+            const token = diagnosticsToken(req);
+            const session = diagnosticsSessions.get(token);
+            if (!session || session.expires <= Date.now()) return response(res, 401, { error: 'Oturum gerekli.' });
+            if (pathname === diagnosticsPath + '/logout' && req.method === 'POST') {
+                await requestBody(req);
+                diagnosticsSessions.delete(token);
+                diagnosticsCookie(res, '', 0);
+                return response(res, 200, { ok: true });
+            }
+            if (pathname === diagnosticsPath + '/status' && req.method === 'GET') return response(res, 200, { devices: diagnosticsStatus(session.account) });
+            if (pathname === diagnosticsPath + '/log' && req.method === 'POST') return await diagnosticsLog(req, res, session.account);
+        }
         if (pathname === prefix + '/health' && req.method === 'GET') return response(res, 200, { status: 'ok' });
         if (pathname === prefix + '/register' && req.method === 'POST') return await signIn(req, res, true);
         if (pathname === prefix + '/login' && req.method === 'POST') return await signIn(req, res, false);
@@ -227,6 +362,10 @@ server.on('upgrade', (req, socket, head) => {
             try { handleMessage(connection, JSON.parse(payload.toString('utf8'))); } catch { connection.close(1008); }
         });
         connection.on('close', (code, reason) => {
+            connection.pendingDiagnosticLog?.complete(null);
+            if (connection.memorySample && byDevice.get(key) === connection) {
+                saveSample.run(device.account, device.id, JSON.stringify(connection.memorySample));
+            }
             const normal = code === 1000 && ['stopped', 'watcher idle', 'refresh', 'logout'].includes(reason.toString());
             for (const [id, pair] of pairs) {
                 if (pair.vision === connection || pair.watcher === connection) end(id, normal ? 'closed' : 'peer-lost');

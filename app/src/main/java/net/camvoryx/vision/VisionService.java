@@ -2,6 +2,7 @@ package net.camvoryx.vision;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -17,6 +18,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.Debug;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -27,6 +29,8 @@ import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 import org.json.JSONObject;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 public final class VisionService extends Service implements RtcPublisher.Signals {
@@ -39,6 +43,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
             .readTimeout(0, TimeUnit.SECONDS).pingInterval(45, TimeUnit.SECONDS).build();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable reconnect = this::connect;
+    private final ExecutorService diagnostics = Executors.newSingleThreadExecutor();
     private VisionStore store;
     private VisionStore.Config config;
     private FullFrameCamera.Lens lens;
@@ -51,6 +56,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     private boolean acknowledged;
     private boolean running;
     private boolean stopRequested;
+    private boolean measuringMemory;
     private JSONObject battery = VisionStore.json("type", "battery", "percent", JSONObject.NULL, "charging", false);
     private String error = "";
     private final BroadcastReceiver deviceReceiver = new BroadcastReceiver() {
@@ -161,7 +167,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
             @Override public void onOpen(WebSocket connection, Response response) {
                 handler.post(() -> {
                     if (socket != connection || !running) return;
-                    send(VisionStore.json("type", "ready", "name", store.name()));
+                    send(VisionStore.json("type", "ready", "name", store.name(), "diagnostics", true));
                     handler.postDelayed(() -> {
                         if (socket == connection && !acknowledged) lost(connection, false, "hazır yanıtı zaman aşımı");
                     }, 12000);
@@ -215,6 +221,14 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                     VisionStore.log("Ubuntu hazır bağlantısı doğrulandı.");
                     statusChanged();
                 }
+                case "diagnostics-memory" -> { if (acknowledged) measureMemory(); }
+                case "diagnostics-log" -> {
+                    if (!acknowledged || id.isEmpty()) return;
+                    String log = VisionStore.logs();
+                    String recent = log.substring(Math.max(0, log.length() - 6400));
+                    send(VisionStore.json("type", "diagnostics-log", "id", id, "log",
+                            "Camvoryx Vision " + BuildConfig.VERSION_NAME + "\n" + recent));
+                }
                 case "deviceCount" -> {
                     store.prefs.edit().putInt("deviceCount", event.optInt("count")).apply();
                     statusChanged();
@@ -248,6 +262,35 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         RtcPublisher closing = publisher;
         publisher = null;
         closing.shutdown();
+    }
+
+    private void measureMemory() {
+        if (measuringMemory) return;
+        measuringMemory = true;
+        WebSocket requestedSocket = socket;
+        diagnostics.execute(() -> {
+            JSONObject sample;
+            try {
+                ActivityManager.MemoryInfo system = new ActivityManager.MemoryInfo();
+                getSystemService(ActivityManager.class).getMemoryInfo(system);
+                Debug.MemoryInfo process = new Debug.MemoryInfo();
+                Debug.getMemoryInfo(process);
+                sample = VisionStore.json("type", "diagnostics-memory", "totalKiB", system.totalMem / 1024,
+                        "availableKiB", system.availMem / 1024, "lowMemory", system.lowMemory,
+                        "visionKiB", process.getTotalPss(), "nativeKiB", Debug.getNativeHeapAllocatedSize() / 1024);
+            } catch (RuntimeException ignored) {
+                sample = null;
+            }
+            JSONObject result = sample;
+            handler.post(() -> {
+                measuringMemory = false;
+                if (result == null || !running || requestedSocket != socket || !acknowledged) return;
+                send(VisionStore.json("type", "diagnostics-memory", "totalKiB", result.optLong("totalKiB"),
+                        "availableKiB", result.optLong("availableKiB"), "lowMemory", result.optBoolean("lowMemory"),
+                        "visionKiB", result.optInt("visionKiB"), "nativeKiB", result.optLong("nativeKiB"),
+                        "viewers", publisher == null ? 0 : publisher.viewers()));
+            });
+        });
     }
 
     @Override public void send(JSONObject message) { if (socket != null) socket.send(message.toString()); }
@@ -288,6 +331,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     @Override public void onDestroy() {
         boolean wasRunning = running;
         running = false;
+        diagnostics.shutdown();
         if (wasRunning && !stopRequested) IncidentReports.record("service", "Android, Vision yayın servisini durdurdu.");
         keepStreamingAwake(false);
         handler.removeCallbacks(reconnect);

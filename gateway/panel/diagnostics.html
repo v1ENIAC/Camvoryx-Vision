@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="tr">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Camvoryx · Yayıncı Tanılama</title>
+    <link rel="stylesheet" href="diagnostics.css">
+    <script defer src="diagnostics.js"></script>
+</head>
+<body>
+<main>
+    <header>
+        <h1>Camvoryx canlı tanılama</h1>
+        <button id="logout" type="button" hidden>Çıkış yap</button>
+    </header>
+    <form id="login" hidden>
+        <label>Kullanıcı adı<input name="username" autocomplete="username" required></label>
+        <label>Şifre<input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Giriş yap</button>
+    </form>
+    <p id="notice" role="status"></p>
+    <section id="dashboard" hidden>
+        <div id="devices"></div>
+        <section id="log-panel" hidden>
+            <div class="section-heading">
+                <h2 id="log-title">Cihaz logu</h2>
+                <a id="download" download="Camvoryx-Vision.log.txt" hidden>İndir</a>
+            </div>
+            <p id="log-status" role="status"></p>
+            <pre id="log" tabindex="0" hidden></pre>
+        </section>
+    </section>
+</main>
+</body>
+</html>

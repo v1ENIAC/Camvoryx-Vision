@@ -20,7 +20,8 @@ test('same-account battery, session teardown and the five-device quota', { timeo
     const root = `http://127.0.0.1:${port}/camvoryx-api`;
     const runner = spawn(process.execPath, ['server.mjs'], {
         cwd: new URL('.', import.meta.url),
-        env: { ...process.env, CAMVORYX_DB: join(scratch, 'accounts.sqlite'), PORT: String(port) },
+        env: { ...process.env, CAMVORYX_DB: join(scratch, 'accounts.sqlite'), PORT: String(port),
+            CAMVORYX_REPORT_ACCOUNT: 'account', CAMVORYX_SMTP_HOST: '' },
         stdio: 'ignore'
     });
     const sockets = [];
@@ -61,13 +62,51 @@ test('same-account battery, session teardown and the five-device quota', { timeo
         const viewer = connect(viewerIdentity.token);
         const rival = connect(rivalIdentity.token);
         await Promise.all([vision, viewer, rival].map(peer => peer.read(message => message.type === 'hello')));
-        vision.send({ type: 'ready' });
+        vision.send({ type: 'ready', diagnostics: true });
         await vision.read(message => message.type === 'ready');
         vision.send({ type: 'battery', percent: 66, charging: true });
         const visible = await viewer.read(message => message.devices?.some(device => device.battery?.percent === 66));
         assert.equal(visible.devices[0].battery.charging, true);
         const hidden = await rival.read(message => message.type === 'devices');
         assert.deepEqual(hidden.devices, []);
+        const dashboard = root + '/diagnostics';
+        const panel = await fetch(dashboard);
+        assert.match(await panel.text(), /Camvoryx canlı tanılama/);
+        assert.match(panel.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+        const credentials = (username, password = 'fixture-password') => fetch(dashboard + '/login', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password })
+        });
+        assert.equal((await fetch(dashboard + '/status')).status, 401);
+        assert.equal((await credentials('other')).status, 401);
+        assert.equal((await credentials('account', 'wrong-password')).status, 401);
+        const panelLogin = await credentials('account');
+        assert.equal(panelLogin.status, 200);
+        const sessionCookie = panelLogin.headers.get('set-cookie');
+        assert.match(sessionCookie, /HttpOnly; Secure; SameSite=Strict/);
+        const cookie = sessionCookie.split(';')[0];
+        const status = () => fetch(dashboard + '/status', { headers: { Cookie: cookie } }).then(response => response.json());
+        assert.equal((await status()).devices[0].supported, true);
+        await vision.read(message => message.type === 'diagnostics-memory');
+        vision.send({ type: 'diagnostics-memory', totalKiB: 6000000, availableKiB: 2000000, visionKiB: 160000,
+            nativeKiB: 40000, viewers: 1, lowMemory: false });
+        let sample;
+        for (let i = 0; i < 30 && !sample; i++) {
+            sample = (await status()).devices[0].memory;
+            if (!sample) await delay(20);
+        }
+        assert.equal(sample?.visionKiB, 160000);
+        assert.equal(sample?.peakKiB, 160000);
+        const requestLog = fetch(dashboard + '/log', {
+            method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: visionIdentity.deviceId })
+        });
+        const logRequest = await vision.read(message => message.type === 'diagnostics-log');
+        vision.send({ type: 'diagnostics-log', id: logRequest.id, log: 'Camvoryx Vision fixture log' });
+        const liveLog = await requestLog.then(response => response.json());
+        assert.equal(liveLog.source, 'live');
+        assert.equal(liveLog.log, 'Camvoryx Vision fixture log');
+        await fetch(dashboard + '/logout', { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: '{}' });
+        assert.equal((await fetch(dashboard + '/status', { headers: { Cookie: cookie } })).status, 401);
         rival.send({ type: 'watch', deviceId: visionIdentity.deviceId, quality: 'hd' });
         await rival.read(message => message.type === 'unavailable');
         viewer.send({ type: 'watch', deviceId: visionIdentity.deviceId, quality: 'sd' });
