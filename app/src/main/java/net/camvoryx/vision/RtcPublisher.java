@@ -110,7 +110,7 @@ final class RtcPublisher {
             levels = ladder(group);
         }
         if (levels.isEmpty()) { signals.send(VisionStore.json("type", "end", "id", id)); return; }
-        peers.put(id, new Peer(id, group, levels, config.slow ? 0 : levels.size() - 1));
+        peers.put(id, new Peer(id, group, levels, startingLevel(levels, group)));
         handler.postDelayed(() -> {
             Peer peer = peers.get(id);
             if (peer != null && !peer.connected) end(id, true);
@@ -124,6 +124,11 @@ final class RtcPublisher {
             if ((level.height() >= 720) == hd && level.height() <= lens.maxHeight()) levels.add(level);
         }
         return levels;
+    }
+
+    private int startingLevel(List<VisionStore.Level> levels, String group) {
+        if (config.slow || thermal >= PowerManager.THERMAL_STATUS_SEVERE || "hd".equals(group)) return 0;
+        return levels.size() - 1;
     }
 
     void offer(String id, String offer) {
@@ -257,7 +262,7 @@ final class RtcPublisher {
                 else if (!requested.equals(peer.quality)) {
                     peer.quality = requested;
                     peer.levels = choices;
-                    peer.index = config.slow || thermal >= PowerManager.THERMAL_STATUS_SEVERE ? 0 : choices.size() - 1;
+                    peer.index = startingLevel(choices, requested);
                     peer.stable = 0;
                     peer.congested = 0;
                     updateCapture();
@@ -379,7 +384,7 @@ final class RtcPublisher {
         }
         camera.setProfile(captureSize, maxFps);
         updateTorch();
-        for (Peer peer : peers.values()) if (peer.connected) applyEncoding(peer, captureSize);
+        for (Peer peer : peers.values()) if (peer.connected) applyEncoding(peer, captureSize, maxFps);
         signals.statusChanged();
     }
 
@@ -395,21 +400,24 @@ final class RtcPublisher {
         }
     }
 
-    private void applyEncoding(Peer peer, Size input) {
+    private void applyEncoding(Peer peer, Size input, int captureFps) {
         VisionStore.Level level = peer.level();
-        if (level.equals(peer.encodedLevel) && input.equals(peer.encodedInput)) return;
+        // The camera already caps the input cadence. Only slower peers need a second cap.
+        int senderFps = level.fps() < captureFps ? level.fps() : 0;
+        if (level.equals(peer.encodedLevel) && input.equals(peer.encodedInput) && senderFps == peer.senderFps) return;
         RtpParameters parameters = peer.video.getParameters();
         if (parameters.encodings.isEmpty()) return;
         double scale = Math.max(1, FullFrameCamera.shortEdge(input) / (double) level.height());
         for (RtpParameters.Encoding encoding : parameters.encodings) {
             encoding.maxBitrateBps = level.bitrate(config.slow);
-            encoding.maxFramerate = level.fps();
+            encoding.maxFramerate = senderFps == 0 ? null : senderFps;
             encoding.scaleResolutionDownBy = scale;
         }
         parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
         if (peer.video.setParameters(parameters)) {
             peer.encodedLevel = level;
             peer.encodedInput = input;
+            peer.senderFps = senderFps;
         }
     }
 
@@ -470,7 +478,7 @@ final class RtcPublisher {
         if (!peer.connected || estimate <= 0 || thermal >= PowerManager.THERMAL_STATUS_SEVERE) return;
         int previous = peer.index;
         int cap = peer.level().bitrate(config.slow);
-        boolean underPressure = estimate < cap * .60
+        boolean underPressure = estimate < cap * .75
                 || (bandwidthLimited && estimate < cap * (config.slow ? 1.15 : .90));
         if (underPressure && peer.index > 0) {
             if (++peer.congested >= 2) { peer.index--; peer.congested = 0; }
@@ -541,6 +549,7 @@ final class RtcPublisher {
         int congested;
         VisionStore.Level encodedLevel;
         Size encodedInput;
+        int senderFps;
         boolean remoteReady;
         boolean connected;
         boolean flash;
