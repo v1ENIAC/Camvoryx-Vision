@@ -487,6 +487,7 @@ final class RtcPublisher {
         peer.connection.getStats(report -> {
             Map<String, RTCStats> stats = report.getStatsMap();
             RTCStats pair = null;
+            RTCStats video = null;
             boolean bandwidthLimited = false;
             for (RTCStats stat : stats.values()) {
                 Map<String, Object> fields = stat.getMembers();
@@ -494,6 +495,7 @@ final class RtcPublisher {
                     pair = stats.get(id);
                 } else if ("outbound-rtp".equals(stat.getType()) && "video".equals(fields.get("kind"))) {
                     bandwidthLimited |= "bandwidth".equals(fields.get("qualityLimitationReason"));
+                    video = stat;
                 }
             }
             if (pair == null) {
@@ -504,9 +506,53 @@ final class RtcPublisher {
             Object available = pair == null ? null : pair.getMembers().get("availableOutgoingBitrate");
             double estimate = available instanceof Number number ? number.doubleValue() : -1;
             boolean limited = bandwidthLimited;
-            withPeer(peer, () -> { if (peer.statsTicket == ticket) adapt(peer, estimate, limited); });
+            VideoTiming timing = VideoTiming.read(video);
+            double rtt = pair == null ? Double.NaN : VideoTiming.number(pair.getMembers(), "currentRoundTripTime");
+            withPeer(peer, () -> {
+                if (peer.statsTicket != ticket) return;
+                logVideoTiming(peer, timing, rtt);
+                adapt(peer, estimate, limited);
+            });
         });
         handler.postDelayed(() -> qualityCheck(peer, ticket), 4000);
+    }
+
+    private void logVideoTiming(Peer peer, VideoTiming current, double rtt) {
+        if (current == null) return;
+        VideoTiming previous = peer.videoTiming;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (previous != null && now < peer.nextTimingLog) return;
+        peer.videoTiming = current;
+        if (previous == null) return;
+        peer.nextTimingLog = now + 16000;
+        StringBuilder line = new StringBuilder("Video süresi");
+        if (current.frames > previous.frames) {
+            appendTiming(line, "kodlama", (current.encodeTime - previous.encodeTime) / (current.frames - previous.frames));
+        }
+        if (current.packets > previous.packets) {
+            appendTiming(line, "gönderim kuyruğu", (current.packetDelay - previous.packetDelay) / (current.packets - previous.packets));
+        }
+        appendTiming(line, "ağ gidiş-dönüş", rtt);
+        if (line.length() > "Video süresi".length()) VisionStore.log(line.toString());
+    }
+
+    private static void appendTiming(StringBuilder line, String label, double seconds) {
+        if (Double.isFinite(seconds) && seconds >= 0 && seconds <= 60) {
+            line.append(" · ").append(label).append(' ').append(Math.round(seconds * 1000)).append(" ms");
+        }
+    }
+
+    private record VideoTiming(double frames, double encodeTime, double packets, double packetDelay) {
+        static VideoTiming read(RTCStats video) {
+            if (video == null) return null;
+            Map<String, Object> fields = video.getMembers();
+            return new VideoTiming(number(fields, "framesEncoded"), number(fields, "totalEncodeTime"),
+                    number(fields, "packetsSent"), number(fields, "totalPacketSendDelay"));
+        }
+
+        static double number(Map<String, Object> fields, String name) {
+            return fields.get(name) instanceof Number value ? value.doubleValue() : Double.NaN;
+        }
     }
 
     private void adapt(Peer peer, double estimate, boolean bandwidthLimited) {
@@ -589,6 +635,8 @@ final class RtcPublisher {
         VisionStore.Level encodedLevel;
         Size encodedInput;
         int senderFps;
+        VideoTiming videoTiming;
+        long nextTimingLog;
         boolean remoteReady;
         boolean connected;
         boolean flash;
@@ -613,6 +661,8 @@ final class RtcPublisher {
                 boolean connected = state == PeerConnection.PeerConnectionState.CONNECTED;
                 if (peer.connected != connected) {
                     peer.connected = connected;
+                    peer.videoTiming = null;
+                    peer.nextTimingLog = 0;
                     peer.stable = 0;
                     peer.congested = 0;
                     int ticket = ++peer.statsTicket;
