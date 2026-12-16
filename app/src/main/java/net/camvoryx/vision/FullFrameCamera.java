@@ -44,10 +44,11 @@ final class FullFrameCamera {
     private Size size;
     private int fps;
     private int generation;
-    private boolean opened;
+    private boolean openPending;
     private boolean ended;
+    private Runnable finishStop;
     private boolean torch;
-    private long lastFrame;
+    private long nextFrame;
 
     FullFrameCamera(Context context, Lens lens, SurfaceTextureHelper texture, CapturerObserver observer, Consumer<String> failure) {
         this.context = context;
@@ -126,11 +127,14 @@ final class FullFrameCamera {
             if (output.equals(size) && frameRate == fps) return;
             boolean sizeChanged = !output.equals(size);
             size = output;
-            fps = frameRate;
+            if (fps != frameRate) {
+                fps = frameRate;
+                nextFrame = 0;
+            }
             if (device == null) {
-                if (!opened) open();
-            } else if (sizeChanged || session == null) configure();
-            else request(session);
+                if (!openPending) open();
+            } else if (sizeChanged) configure();
+            else if (session != null) request(session);
         });
     }
 
@@ -144,24 +148,38 @@ final class FullFrameCamera {
 
     @SuppressLint("MissingPermission")
     private void open() {
-        opened = true;
+        openPending = true;
         try {
             context.getSystemService(CameraManager.class).openCamera(lens.id(), new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice openedDevice) {
-                    if (ended) { openedDevice.close(); return; }
+                    openPending = false;
+                    if (ended) {
+                        openedDevice.close();
+                        finishStopIfReady();
+                        return;
+                    }
                     device = openedDevice;
                     configure();
                 }
                 @Override public void onDisconnected(CameraDevice disconnected) {
-                    disconnected.close();
-                    if (!ended) failure.accept("Kamera bağlantısı kesildi.");
+                    onDeviceFailure(disconnected, "Kamera bağlantısı kesildi.");
                 }
                 @Override public void onError(CameraDevice failed, int code) {
-                    failed.close();
-                    if (!ended) failure.accept("Kamera açılamadı (" + code + ").");
+                    onDeviceFailure(failed, "Kamera açılamadı (" + code + ").");
                 }
             }, texture.getHandler());
-        } catch (Exception error) { failure.accept("Kamera açılamadı. Kamera iznini kontrol et."); }
+        } catch (Exception error) {
+            openPending = false;
+            failure.accept("Kamera açılamadı. Kamera iznini kontrol et.");
+        }
+    }
+
+    private void onDeviceFailure(CameraDevice failed, String message) {
+        openPending = false;
+        failed.close();
+        if (device == failed) device = null;
+        if (ended) finishStopIfReady();
+        else failure.accept(message);
     }
 
     @SuppressWarnings("deprecation")
@@ -178,13 +196,15 @@ final class FullFrameCamera {
                     if (ticket != generation || ended) { configured.close(); return; }
                     session = configured;
                     if (!request(configured)) return;
-                    lastFrame = 0;
+                    nextFrame = 0;
                     observer.onCapturerStarted(true);
                     texture.startListening(frame -> {
-                        if (ended || ticket != generation ||
-                                frame.getTimestampNs() - lastFrame < 1_000_000_000L / fps - 1_000_000L) return;
-                        lastFrame = frame.getTimestampNs();
-                        VideoFrame upright = new VideoFrame(frame.getBuffer(), rotation(), frame.getTimestampNs());
+                        long timestamp = frame.getTimestampNs();
+                        if (ended || ticket != generation || timestamp + 1_000_000L < nextFrame) return;
+                        long interval = 1_000_000_000L / fps;
+                        // Follow the target cadence without making up missed frames in a burst.
+                        nextFrame = Math.max(nextFrame + interval, timestamp + interval / 2);
+                        VideoFrame upright = new VideoFrame(frame.getBuffer(), rotation(), timestamp);
                         observer.onFrameCaptured(upright);
                     });
                 }
@@ -245,7 +265,15 @@ final class FullFrameCamera {
             if (device != null) device.close();
             if (surface != null) surface.release();
             observer.onCapturerStopped();
-            done.run();
+            finishStop = done;
+            finishStopIfReady();
         });
+    }
+
+    private void finishStopIfReady() {
+        if (openPending || finishStop == null) return;
+        Runnable done = finishStop;
+        finishStop = null;
+        done.run();
     }
 }

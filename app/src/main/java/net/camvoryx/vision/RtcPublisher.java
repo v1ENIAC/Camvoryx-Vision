@@ -25,6 +25,7 @@ import org.webrtc.RtpParameters;
 import org.webrtc.RtpReceiver;
 import org.webrtc.RtpSender;
 import org.webrtc.RtpTransceiver;
+import org.webrtc.RTCStats;
 import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
 import org.webrtc.SurfaceTextureHelper;
@@ -39,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 
 final class RtcPublisher {
+    private static final long CAPTURE_DOWNSHIFT_DELAY_MS = 12000;
     interface Signals {
         void send(JSONObject json);
         void statusChanged();
@@ -59,6 +61,9 @@ final class RtcPublisher {
     private AudioSource audioSource;
     private SurfaceTextureHelper texture;
     private FullFrameCamera camera;
+    private Size captureSize;
+    private Size pendingCaptureSize;
+    private final Runnable reduceCapture = () -> updateCapture(true);
     private boolean cameraClosing;
     private boolean retired;
     private int thermal;
@@ -224,15 +229,24 @@ final class RtcPublisher {
         String reason = "";
         switch (request.optString("type")) {
             case "flash" -> {
-                if (hasTorch() && thermal < PowerManager.THERMAL_STATUS_SEVERE) peer.flash = enabled;
+                if (hasTorch() && thermal < PowerManager.THERMAL_STATUS_SEVERE) {
+                    peer.flash = enabled;
+                    updateTorch();
+                }
                 else reason = "Flaş bu kamerada kullanılamıyor.";
             }
             case "listen" -> {
-                if (peer.ambient != null) peer.listen = enabled;
+                if (peer.ambient != null) {
+                    peer.listen = enabled;
+                    audio();
+                }
                 else reason = "Vision’da ortam mikrofonu kapalı.";
             }
             case "talk" -> {
-                if (peer.incoming != null) peer.talk = enabled;
+                if (peer.incoming != null) {
+                    peer.talk = enabled;
+                    audio();
+                }
                 else reason = "Vision bu oturumda ses alamıyor.";
             }
             case "quality" -> {
@@ -245,11 +259,12 @@ final class RtcPublisher {
                     peer.levels = choices;
                     peer.index = config.slow || thermal >= PowerManager.THERMAL_STATUS_SEVERE ? 0 : choices.size() - 1;
                     peer.stable = 0;
+                    peer.congested = 0;
+                    updateCapture();
                 }
             }
             default -> { return; }
         }
-        updateCapture();
         capabilities(peer, reason);
     }
 
@@ -322,11 +337,15 @@ final class RtcPublisher {
         if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
             for (Peer peer : peers.values()) { peer.index = 0; peer.flash = false; capabilities(peer, ""); }
         }
+        audio();
         updateCapture();
     }
 
     private void updateCapture() {
-        audio();
+        updateCapture(false);
+    }
+
+    private void updateCapture(boolean downshiftReady) {
         if (retired || thermal >= PowerManager.THERMAL_STATUS_CRITICAL || viewers() == 0) {
             stopCamera();
             signals.statusChanged();
@@ -339,22 +358,48 @@ final class RtcPublisher {
             maxHeight = Math.max(maxHeight, peer.level().height());
             maxFps = Math.max(maxFps, peer.level().fps());
         }
-        Size size = lens.at(maxHeight);
+        Size requestedSize = lens.at(maxHeight);
         if (camera == null) {
             texture = SurfaceTextureHelper.create("camvoryx-camera", egl.getEglBaseContext());
             if (texture == null) { failCamera("Kamera görüntü kanalı açılamadı."); return; }
             camera = new FullFrameCamera(context, lens, texture, videoSource.getCapturerObserver(), this::failCamera);
             VisionStore.log("İlk izleyici bağlandı. Kamera açılıyor.");
         }
-        camera.setProfile(size, maxFps);
-        camera.setTorch(peers.values().stream().anyMatch(peer -> peer.connected && peer.flash));
-        for (Peer peer : peers.values()) if (peer.connected) applyEncoding(peer, size);
+        if (captureSize != null && FullFrameCamera.shortEdge(requestedSize) < FullFrameCamera.shortEdge(captureSize)
+                && thermal < PowerManager.THERMAL_STATUS_SEVERE && !downshiftReady) {
+            if (!requestedSize.equals(pendingCaptureSize)) {
+                cancelCaptureReduction();
+                pendingCaptureSize = requestedSize;
+                handler.postDelayed(reduceCapture, CAPTURE_DOWNSHIFT_DELAY_MS);
+            }
+        } else {
+            cancelCaptureReduction();
+            if (!requestedSize.equals(captureSize)) VisionStore.log("Kamera çıkışı: " + requestedSize + ".");
+            captureSize = requestedSize;
+        }
+        camera.setProfile(captureSize, maxFps);
+        updateTorch();
+        for (Peer peer : peers.values()) if (peer.connected) applyEncoding(peer, captureSize);
         signals.statusChanged();
     }
 
+    private void cancelCaptureReduction() {
+        if (pendingCaptureSize == null) return;
+        handler.removeCallbacks(reduceCapture);
+        pendingCaptureSize = null;
+    }
+
+    private void updateTorch() {
+        if (camera != null && !cameraClosing) {
+            camera.setTorch(peers.values().stream().anyMatch(peer -> peer.connected && peer.flash));
+        }
+    }
+
     private void applyEncoding(Peer peer, Size input) {
-        RtpParameters parameters = peer.video.getParameters();
         VisionStore.Level level = peer.level();
+        if (level.equals(peer.encodedLevel) && input.equals(peer.encodedInput)) return;
+        RtpParameters parameters = peer.video.getParameters();
+        if (parameters.encodings.isEmpty()) return;
         double scale = Math.max(1, FullFrameCamera.shortEdge(input) / (double) level.height());
         for (RtpParameters.Encoding encoding : parameters.encodings) {
             encoding.maxBitrateBps = level.bitrate(config.slow);
@@ -362,7 +407,10 @@ final class RtcPublisher {
             encoding.scaleResolutionDownBy = scale;
         }
         parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
-        peer.video.setParameters(parameters);
+        if (peer.video.setParameters(parameters)) {
+            peer.encodedLevel = level;
+            peer.encodedInput = input;
+        }
     }
 
     private void failCamera(String message) {
@@ -373,8 +421,10 @@ final class RtcPublisher {
     }
 
     private void stopCamera() {
+        cancelCaptureReduction();
         if (camera == null || cameraClosing) return;
         cameraClosing = true;
+        captureSize = null;
         SurfaceTextureHelper pipe = texture;
         camera.stop(() -> {
             pipe.dispose();
@@ -392,28 +442,46 @@ final class RtcPublisher {
     private void qualityCheck(Peer peer, int ticket) {
         if (!peer.connected || retired || peers.get(peer.id) != peer || peer.statsTicket != ticket) return;
         peer.connection.getStats(report -> {
-            double available = -1;
-            for (var stat : report.getStatsMap().values()) {
-                if (!"candidate-pair".equals(stat.getType()) || !"succeeded".equals(stat.getMembers().get("state"))) continue;
-                Object estimate = stat.getMembers().get("availableOutgoingBitrate");
-                if (estimate instanceof Number value) available = Math.max(available, value.doubleValue());
+            Map<String, RTCStats> stats = report.getStatsMap();
+            RTCStats pair = null;
+            boolean bandwidthLimited = false;
+            for (RTCStats stat : stats.values()) {
+                Map<String, Object> fields = stat.getMembers();
+                if ("transport".equals(stat.getType()) && fields.get("selectedCandidatePairId") instanceof String id) {
+                    pair = stats.get(id);
+                } else if ("outbound-rtp".equals(stat.getType()) && "video".equals(fields.get("kind"))) {
+                    bandwidthLimited |= "bandwidth".equals(fields.get("qualityLimitationReason"));
+                }
             }
-            double estimate = available;
-            withPeer(peer, () -> { if (peer.statsTicket == ticket) adapt(peer, estimate); });
+            if (pair == null) {
+                pair = stats.values().stream().filter(stat -> "candidate-pair".equals(stat.getType())
+                        && "succeeded".equals(stat.getMembers().get("state"))
+                        && Boolean.TRUE.equals(stat.getMembers().get("nominated"))).findFirst().orElse(null);
+            }
+            Object available = pair == null ? null : pair.getMembers().get("availableOutgoingBitrate");
+            double estimate = available instanceof Number number ? number.doubleValue() : -1;
+            boolean limited = bandwidthLimited;
+            withPeer(peer, () -> { if (peer.statsTicket == ticket) adapt(peer, estimate, limited); });
         });
         handler.postDelayed(() -> qualityCheck(peer, ticket), 4000);
     }
 
-    private void adapt(Peer peer, double estimate) {
+    private void adapt(Peer peer, double estimate, boolean bandwidthLimited) {
         if (!peer.connected || estimate <= 0 || thermal >= PowerManager.THERMAL_STATUS_SEVERE) return;
         int previous = peer.index;
-        if (estimate < peer.level().bitrate(config.slow) * (config.slow ? 1.15 : .9)) {
-            peer.index = Math.max(0, peer.index - 1);
+        int cap = peer.level().bitrate(config.slow);
+        boolean underPressure = estimate < cap * .60
+                || (bandwidthLimited && estimate < cap * (config.slow ? 1.15 : .90));
+        if (underPressure && peer.index > 0) {
+            if (++peer.congested >= 2) { peer.index--; peer.congested = 0; }
             peer.stable = 0;
-        } else if (peer.index + 1 < peer.levels.size() &&
-                estimate > peer.levels.get(peer.index + 1).bitrate(config.slow) * (config.slow ? 1.45 : 1.18)) {
-            if (++peer.stable >= (config.slow ? 5 : 2)) { peer.index++; peer.stable = 0; }
-        } else peer.stable = 0;
+        } else {
+            peer.congested = 0;
+            if (!underPressure && peer.index + 1 < peer.levels.size()
+                    && estimate > peer.levels.get(peer.index + 1).bitrate(config.slow) * (config.slow ? 1.45 : 1.18)) {
+                if (++peer.stable >= (config.slow ? 5 : 2)) { peer.index++; peer.stable = 0; }
+            } else peer.stable = 0;
+        }
         if (previous != peer.index) {
             VisionStore.log("Ağ profili " + peer.level().height() + "p seçti.");
             updateCapture();
@@ -427,6 +495,7 @@ final class RtcPublisher {
         if (peer.battery != null) peer.battery.dispose();
         if (peer.connection != null) peer.connection.dispose();
         if (peer.ambient != null) peer.ambient.dispose();
+        audio();
         updateCapture();
         if (peers.isEmpty() && !cameraClosing) releaseFactory();
     }
@@ -469,6 +538,9 @@ final class RtcPublisher {
         DataChannel battery;
         int index;
         int stable;
+        int congested;
+        VisionStore.Level encodedLevel;
+        Size encodedInput;
         boolean remoteReady;
         boolean connected;
         boolean flash;
@@ -493,6 +565,8 @@ final class RtcPublisher {
                 boolean connected = state == PeerConnection.PeerConnectionState.CONNECTED;
                 if (peer.connected != connected) {
                     peer.connected = connected;
+                    peer.stable = 0;
+                    peer.congested = 0;
                     int ticket = ++peer.statsTicket;
                     if (connected) {
                         signals.send(VisionStore.json("type", "connected", "id", peer.id));
@@ -503,6 +577,7 @@ final class RtcPublisher {
                             if (peers.get(peer.id) == peer && !peer.connected && peer.statsTicket == ticket) end(peer.id, true);
                         }, 8000);
                     }
+                    audio();
                     updateCapture();
                 }
             });
