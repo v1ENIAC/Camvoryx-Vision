@@ -1,0 +1,23 @@
+name: camvoryx-staging
+services:
+  gateway:
+    build:
+      context: ..
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      CAMVORYX_REPORT_ACCOUNT: izleyici
+    ports: ["127.0.0.1:18742:18741"]
+    volumes: [accounts:/app/data]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18741/camvoryx-api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 4s
+      start_period: 5s
+volumes:
+  accounts:
+    external: true
+    name: camvoryx-staging_accounts
