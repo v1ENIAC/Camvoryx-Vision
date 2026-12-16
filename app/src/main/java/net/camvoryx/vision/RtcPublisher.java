@@ -1,6 +1,10 @@
 package net.camvoryx.vision;
 
 import android.content.Context;
+import android.hardware.camera2.CameraCharacteristics;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.util.Size;
@@ -53,12 +57,15 @@ final class RtcPublisher {
     private VideoSource videoSource;
     private VideoTrack videoTrack;
     private AudioSource audioSource;
-    private AudioTrack audioTrack;
     private SurfaceTextureHelper texture;
     private FullFrameCamera camera;
     private boolean cameraClosing;
     private boolean retired;
     private int thermal;
+    private boolean speakerActive;
+    private int previousAudioMode;
+    private boolean previousSpeaker;
+    private AudioDeviceInfo previousDevice;
     private JSONObject battery = VisionStore.json();
 
     RtcPublisher(Context context, Handler handler, VisionStore.Config config, FullFrameCamera.Lens lens, Signals signals) {
@@ -78,6 +85,7 @@ final class RtcPublisher {
         egl = EglBase.create();
         audioDevice = JavaAudioDeviceModule.builder(context).createAudioDeviceModule();
         audioDevice.setAudioRecordEnabled(false);
+        audioDevice.setSpeakerMute(true);
         factory = PeerConnectionFactory.builder().setAudioDeviceModule(audioDevice)
                 .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext())).createPeerConnectionFactory();
@@ -85,24 +93,32 @@ final class RtcPublisher {
         videoTrack = factory.createVideoTrack("camvoryx-vision-video", videoSource);
         if (config.mic) {
             audioSource = factory.createAudioSource(new MediaConstraints());
-            audioTrack = factory.createAudioTrack("camvoryx-vision-audio", audioSource);
-            audioTrack.setEnabled(false);
         }
     }
 
     void open(String id, String quality) {
         if (retired || peers.containsKey(id) || peers.size() >= 4) return;
+        String group = "hd".equals(quality) ? "hd" : "sd";
+        List<VisionStore.Level> levels = ladder(group);
+        if (levels.isEmpty()) {
+            group = "sd".equals(group) ? "hd" : "sd";
+            levels = ladder(group);
+        }
+        if (levels.isEmpty()) { signals.send(VisionStore.json("type", "end", "id", id)); return; }
+        peers.put(id, new Peer(id, group, levels, config.slow ? 0 : levels.size() - 1));
+        handler.postDelayed(() -> {
+            Peer peer = peers.get(id);
+            if (peer != null && !peer.connected) end(id, true);
+        }, 42000);
+    }
+
+    private List<VisionStore.Level> ladder(String quality) {
         boolean hd = "hd".equals(quality);
         List<VisionStore.Level> levels = new ArrayList<>();
         for (VisionStore.Level level : config.levels) {
             if ((level.height() >= 720) == hd && level.height() <= lens.maxHeight()) levels.add(level);
         }
-        if (levels.isEmpty()) { signals.send(VisionStore.json("type", "end", "id", id)); return; }
-        peers.put(id, new Peer(id, levels, config.slow ? 0 : levels.size() - 1));
-        handler.postDelayed(() -> {
-            Peer peer = peers.get(id);
-            if (peer != null && !peer.connected) end(id, true);
-        }, 42000);
+        return levels;
     }
 
     void offer(String id, String offer) {
@@ -123,9 +139,17 @@ final class RtcPublisher {
                         transceiver.getSender().setTrack(videoTrack, false);
                         transceiver.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY);
                         peer.video = transceiver.getSender();
-                    } else if (transceiver.getMediaType() == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO && audioTrack != null) {
-                        transceiver.getSender().setTrack(audioTrack, false);
-                        transceiver.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY);
+                    } else if (transceiver.getMediaType() == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO && peer.incoming == null) {
+                        peer.incoming = (AudioTrack) transceiver.getReceiver().track();
+                        if (peer.incoming != null) peer.incoming.setEnabled(false);
+                        if (audioSource != null) {
+                            peer.ambient = factory.createAudioTrack("camvoryx-vision-audio-" + id, audioSource);
+                            peer.ambient.setEnabled(false);
+                            transceiver.getSender().setTrack(peer.ambient, false);
+                            transceiver.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_RECV);
+                        } else {
+                            transceiver.setDirection(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY);
+                        }
                     } else {
                         transceiver.setDirection(RtpTransceiver.RtpTransceiverDirection.INACTIVE);
                     }
@@ -170,8 +194,107 @@ final class RtcPublisher {
     }
 
     private void sendBattery(Peer peer) {
-        if (peer.battery != null && peer.battery.state() == DataChannel.State.OPEN) {
-            peer.battery.send(new DataChannel.Buffer(ByteBuffer.wrap(battery.toString().getBytes(StandardCharsets.UTF_8)), false));
+        sendControl(peer, battery);
+    }
+
+    private void sendControl(Peer peer, JSONObject message) {
+        if (peer.battery == null || peer.battery.state() != DataChannel.State.OPEN) return;
+        peer.battery.send(new DataChannel.Buffer(ByteBuffer.wrap(message.toString().getBytes(StandardCharsets.UTF_8)), false));
+    }
+
+    private boolean hasTorch() {
+        return Boolean.TRUE.equals(lens.info().get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
+    }
+
+    private void capabilities(Peer peer, String reason) {
+        sendControl(peer, VisionStore.json("type", "controls", "quality", peer.quality,
+                "torchAvailable", hasTorch(), "listenAvailable", peer.ambient != null,
+                "talkAvailable", peer.incoming != null, "flash", peer.flash,
+                "listen", peer.listen, "talk", peer.talk, "reason", reason));
+    }
+
+    private void control(Peer peer, JSONObject request) {
+        if ("inspect".equals(request.optString("type"))) {
+            sendBattery(peer);
+            capabilities(peer, "");
+            return;
+        }
+        if (!peer.connected) return;
+        boolean enabled = request.optBoolean("enabled");
+        String reason = "";
+        switch (request.optString("type")) {
+            case "flash" -> {
+                if (hasTorch() && thermal < PowerManager.THERMAL_STATUS_SEVERE) peer.flash = enabled;
+                else reason = "Flaş bu kamerada kullanılamıyor.";
+            }
+            case "listen" -> {
+                if (peer.ambient != null) peer.listen = enabled;
+                else reason = "Vision’da ortam mikrofonu kapalı.";
+            }
+            case "talk" -> {
+                if (peer.incoming != null) peer.talk = enabled;
+                else reason = "Vision bu oturumda ses alamıyor.";
+            }
+            case "quality" -> {
+                String requested = request.optString("quality");
+                if (!requested.equals("sd") && !requested.equals("hd")) return;
+                List<VisionStore.Level> choices = ladder(requested);
+                if (choices.isEmpty()) reason = "Vision bu kalite grubunu açmadı.";
+                else if (!requested.equals(peer.quality)) {
+                    peer.quality = requested;
+                    peer.levels = choices;
+                    peer.index = config.slow || thermal >= PowerManager.THERMAL_STATUS_SEVERE ? 0 : choices.size() - 1;
+                    peer.stable = 0;
+                }
+            }
+            default -> { return; }
+        }
+        updateCapture();
+        capabilities(peer, reason);
+    }
+
+    private void audio() {
+        boolean speaking = false;
+        boolean recording = false;
+        for (Peer peer : peers.values()) {
+            boolean ambient = peer.connected && peer.listen && thermal < PowerManager.THERMAL_STATUS_CRITICAL;
+            if (peer.ambient != null) peer.ambient.setEnabled(ambient);
+            recording |= ambient;
+            boolean hear = peer.connected && peer.talk;
+            if (peer.incoming != null) peer.incoming.setEnabled(hear);
+            speaking |= hear;
+        }
+        if (audioDevice != null) {
+            audioDevice.setAudioRecordEnabled(recording);
+            audioDevice.setSpeakerMute(!speaking);
+        }
+        routeSpeaker(speaking);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void routeSpeaker(boolean enabled) {
+        if (speakerActive == enabled) return;
+        speakerActive = enabled;
+        AudioManager manager = context.getSystemService(AudioManager.class);
+        if (enabled) {
+            previousAudioMode = manager.getMode();
+            previousSpeaker = manager.isSpeakerphoneOn();
+            if (Build.VERSION.SDK_INT >= 31) previousDevice = manager.getCommunicationDevice();
+            manager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            if (Build.VERSION.SDK_INT >= 31) {
+                for (AudioDeviceInfo device : manager.getAvailableCommunicationDevices()) {
+                    if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && manager.setCommunicationDevice(device)) return;
+                }
+            }
+            manager.setSpeakerphoneOn(true);
+        } else {
+            if (Build.VERSION.SDK_INT >= 31) {
+                manager.clearCommunicationDevice();
+                if (previousDevice != null && previousAudioMode == AudioManager.MODE_IN_COMMUNICATION) {
+                    manager.setCommunicationDevice(previousDevice);
+                }
+            } else manager.setSpeakerphoneOn(previousSpeaker);
+            manager.setMode(previousAudioMode);
         }
     }
 
@@ -197,15 +320,14 @@ final class RtcPublisher {
         if (thermal == value) return;
         thermal = value;
         if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) {
-            for (Peer peer : peers.values()) peer.index = 0;
+            for (Peer peer : peers.values()) { peer.index = 0; peer.flash = false; capabilities(peer, ""); }
         }
         updateCapture();
     }
 
     private void updateCapture() {
+        audio();
         if (retired || thermal >= PowerManager.THERMAL_STATUS_CRITICAL || viewers() == 0) {
-            if (audioTrack != null) audioTrack.setEnabled(false);
-            if (audioDevice != null) audioDevice.setAudioRecordEnabled(false);
             stopCamera();
             signals.statusChanged();
             return;
@@ -225,8 +347,7 @@ final class RtcPublisher {
             VisionStore.log("İlk izleyici bağlandı. Kamera açılıyor.");
         }
         camera.setProfile(size, maxFps);
-        if (audioTrack != null) audioTrack.setEnabled(true);
-        if (audioDevice != null) audioDevice.setAudioRecordEnabled(audioTrack != null);
+        camera.setTorch(peers.values().stream().anyMatch(peer -> peer.connected && peer.flash));
         for (Peer peer : peers.values()) if (peer.connected) applyEncoding(peer, size);
         signals.statusChanged();
     }
@@ -305,6 +426,7 @@ final class RtcPublisher {
         if (notify) signals.send(VisionStore.json("type", "end", "id", id));
         if (peer.battery != null) peer.battery.dispose();
         if (peer.connection != null) peer.connection.dispose();
+        if (peer.ambient != null) peer.ambient.dispose();
         updateCapture();
         if (peers.isEmpty() && !cameraClosing) releaseFactory();
     }
@@ -313,11 +435,11 @@ final class RtcPublisher {
         retired = true;
         for (String id : new ArrayList<>(peers.keySet())) end(id, false);
         if (!cameraClosing) releaseFactory();
+        routeSpeaker(false);
     }
 
     private void releaseFactory() {
         if (factory == null) return;
-        if (audioTrack != null) { audioTrack.dispose(); audioTrack = null; }
         if (audioSource != null) { audioSource.dispose(); audioSource = null; }
         videoTrack.dispose();
         videoSource.dispose();
@@ -337,17 +459,25 @@ final class RtcPublisher {
 
     private static final class Peer {
         final String id;
-        final List<VisionStore.Level> levels;
+        List<VisionStore.Level> levels;
+        String quality;
         final List<IceCandidate> pending = new ArrayList<>();
         PeerConnection connection;
         RtpSender video;
+        AudioTrack ambient;
+        AudioTrack incoming;
         DataChannel battery;
         int index;
         int stable;
         boolean remoteReady;
         boolean connected;
+        boolean flash;
+        boolean listen;
+        boolean talk;
         int statsTicket;
-        Peer(String id, List<VisionStore.Level> levels, int index) { this.id = id; this.levels = levels; this.index = index; }
+        Peer(String id, String quality, List<VisionStore.Level> levels, int index) {
+            this.id = id; this.quality = quality; this.levels = levels; this.index = index;
+        }
         VisionStore.Level level() { return levels.get(index); }
     }
 
@@ -367,6 +497,7 @@ final class RtcPublisher {
                     if (connected) {
                         signals.send(VisionStore.json("type", "connected", "id", peer.id));
                         qualityCheck(peer, ticket);
+                        capabilities(peer, "");
                     } else {
                         handler.postDelayed(() -> {
                             if (peers.get(peer.id) == peer && !peer.connected && peer.statsTicket == ticket) end(peer.id, true);
@@ -386,8 +517,16 @@ final class RtcPublisher {
                 peer.battery = channel;
                 channel.registerObserver(new DataChannel.Observer() {
                     @Override public void onBufferedAmountChange(long previous) {}
-                    @Override public void onStateChange() { withPeer(peer, () -> sendBattery(peer)); }
-                    @Override public void onMessage(DataChannel.Buffer message) {}
+                    @Override public void onStateChange() { withPeer(peer, () -> { sendBattery(peer); capabilities(peer, ""); }); }
+                    @Override public void onMessage(DataChannel.Buffer message) {
+                        if (message.binary || message.data.remaining() > 1024) return;
+                        byte[] data = new byte[message.data.remaining()];
+                        message.data.get(data);
+                        withPeer(peer, () -> {
+                            try { control(peer, new JSONObject(new String(data, StandardCharsets.UTF_8))); }
+                            catch (Exception ignored) {}
+                        });
+                    }
                 });
                 sendBattery(peer);
             });

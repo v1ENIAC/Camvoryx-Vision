@@ -23,6 +23,7 @@ JDK 17 veya 21 ve Android SDK 35 ile `./gradlew :app:assembleDebug` çalıştır
 - `GET /camvoryx-api/signal` WebSocket açılışında `Authorization: Bearer <token>` kullanılır. Watcher, `devices` mesajındaki aynı hesaba ait Vision cihazlarını alır.
 - Watcher `{"type":"watch","deviceId":"…","quality":"sd"}` gönderir. Gateway iki tarafa `session` ve aynı `id` döndürür. Watcher video için `recvonly` transceiver açar. Ses gerekiyorsa ses için de `recvonly` kullanır. Sinyaller `offer`, `answer`, `ice` ve `end` mesajlarıyla aynı oturum kimliğine bağlanır.
 - P2P veri kanalı için Watcher tekliften önce `camvoryx` adlı kanal açar. Vision, `{"type":"battery","percent":66,"charging":true}` biçiminde durum gönderir. Ölçüm yoksa `percent` değeri `null`. Son bilinen bilgi `devices` ve `session` mesajlarında da bulunur.
+- Vision 0.2.0, veri kanalında `flash`, `listen` ve `talk` komutlarını Boolean `enabled` alanıyla alır. `quality` komutunun `quality` alanı `sd` veya `hd` olur. `controls` yanıtı mevcut yetenekleri, etkin durumları ve Vision’ın kullandığı kalite grubunu bildirir. Watcher iki yönlü ses için `sendrecv` müzakeresi yapar. Vision ortam mikrofonunu ancak yerel ayar izin veriyorsa ve en az bir izleyici dinliyorsa açar.
 - Watcher, görüntüyü gösterirken görüntü oranını koruyarak sığdırır. Bu davranış Vision’ın ilettiği tam kadrajın izleme alanında korunmasını sağlar.
 
 ## GitHub güncellemesi

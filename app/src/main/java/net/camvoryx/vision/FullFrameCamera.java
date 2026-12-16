@@ -46,6 +46,7 @@ final class FullFrameCamera {
     private int generation;
     private boolean opened;
     private boolean ended;
+    private boolean torch;
     private long lastFrame;
 
     FullFrameCamera(Context context, Lens lens, SurfaceTextureHelper texture, CapturerObserver observer, Consumer<String> failure) {
@@ -133,6 +134,14 @@ final class FullFrameCamera {
         });
     }
 
+    void setTorch(boolean enabled) {
+        texture.getHandler().post(() -> {
+            if (ended || torch == enabled) return;
+            torch = enabled;
+            if (session != null) request(session);
+        });
+    }
+
     @SuppressLint("MissingPermission")
     private void open() {
         opened = true;
@@ -208,6 +217,10 @@ final class FullFrameCamera {
             if (full != null) request.set(CaptureRequest.SCALER_CROP_REGION, full);
             if (canCorrect(lens.info())) request.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_FAST);
             request.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+            if (Boolean.TRUE.equals(lens.info().get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                request.set(CaptureRequest.FLASH_MODE, torch ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            }
             int[] focus = lens.info().get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
             if (focus != null && Arrays.stream(focus).anyMatch(mode -> mode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
                 request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
