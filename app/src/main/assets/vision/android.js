@@ -10,6 +10,7 @@ let currentMetrics = '';
 let thermal = 0;
 let lastError = '';
 let wallpaperReady = false;
+let publishPaused = false;
 
 function settings() {
     return {
@@ -38,6 +39,7 @@ function handleAuthSubmit(event) {
 
 function handleLogout() { native('logout'); }
 function toggleBroadcast() {
+    if (publishPaused && state.broadcastStatus === 'ready') { native('resume'); return; }
     if (state.broadcastStatus !== 'off') { native('stop'); return; }
     native('start', settings());
 }
@@ -97,6 +99,12 @@ function restoreSettings(config) {
 
 renderBroadcastUI = () => {
     original.renderBroadcastUI();
+    if (publishPaused && state.broadcastStatus === 'ready') {
+        byId('broadcastStatusText').textContent = 'Duraklatıldı';
+        byId('primaryBroadcastIcon').textContent = '▶';
+        byId('primaryBroadcastLabel').textContent = 'Yayına izin ver';
+        byId('viewerSimBar').classList.add('hidden');
+    }
     const running = state.broadcastStatus !== 'off';
     byId('camBackBtn').disabled = running || !supportedHeights.back;
     byId('camFrontBtn').disabled = running || !supportedHeights.front;
@@ -192,6 +200,7 @@ window.camvoryxEvent = (type, data) => {
             break;
         case 'state':
             state.broadcastStatus = data.status || 'off';
+            publishPaused = data.paused === true;
             state.viewerCount = data.viewers || 0;
             state.backoffSeconds = data.backoff || 0;
             currentMetrics = data.metrics || '';
@@ -204,6 +213,7 @@ window.camvoryxEvent = (type, data) => {
         case 'battery': paintBattery(data); break;
         case 'deviceCount': byId('accountDeviceCount').textContent = `${data.count}/5 Cihaz`; break;
         case 'settings': switchTab('settings'); break;
+        case 'publishConfig': restoreSettings(data); break;
         case 'message': showToast(data.text); break;
         case 'update': paintUpdate(data); break;
         case 'wallpaper':

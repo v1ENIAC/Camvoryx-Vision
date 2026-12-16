@@ -160,12 +160,13 @@ function diagnosticsStatus(account) {
     return devices.all(account).filter(device => device.role === 'vision').map(device => {
         const socket = byDevice.get(deviceKey(account, device.id));
         const now = Date.now();
-        if (socket?.supportsDiagnostics && socket.ready && now - (socket.lastMemoryRequest || 0) >= 4500) {
+        if (socket?.supportsDiagnostics && socket.visionOnline && now - (socket.lastMemoryRequest || 0) >= 4500) {
             socket.lastMemoryRequest = now;
             send(socket, { type: 'diagnostics-memory' });
         }
-        return { id: device.id, name: device.name, online: socket?.ready === true,
+        return { id: device.id, name: device.name, online: socket?.visionOnline === true,
             supported: socket?.supportsDiagnostics === true,
+            control: socket?.controlState ?? null,
             memory: socket?.memorySample || JSON.parse(storedSample.get(account, device.id)?.payload || 'null') };
     });
 }
@@ -177,7 +178,7 @@ async function diagnosticsLog(req, res, account) {
         return response(res, 404, { error: 'Yayıncı bulunamadı.' });
     }
     const socket = byDevice.get(deviceKey(account, id));
-    if (socket?.ready && socket.supportsDiagnostics) {
+    if (socket?.visionOnline && socket.supportsDiagnostics) {
         if (socket.pendingDiagnosticLog) return response(res, 429, { error: 'Önceki log isteği işleniyor.' });
         const live = await new Promise(resolve => {
             const requestId = randomUUID();
@@ -197,6 +198,50 @@ async function diagnosticsLog(req, res, account) {
     const stored = savedReport?.get(account, id);
     if (stored) return response(res, 200, { log: JSON.parse(stored.body).log, at: stored.queued, source: 'report' });
     response(res, 404, { error: 'Bu cihazdan alınabilecek bir log bulunamadı.' });
+}
+
+const fpsLimits = [15, 15, 24, 30, 30, 30, 15, 5];
+
+function publisherConfig(input) {
+    if (!input || !['front', 'back'].includes(input.camera) || typeof input.mic !== 'boolean'
+        || !['normal', 'slow'].includes(input.profile) || !Array.isArray(input.levels)
+        || input.levels.length !== fpsLimits.length) return null;
+    if (!input.levels.every((level, i) => typeof level?.enabled === 'boolean'
+        && Number.isInteger(level.fps) && level.fps >= 1 && level.fps <= fpsLimits[i])) return null;
+    return { camera: input.camera, mic: input.mic, profile: input.profile,
+        levels: input.levels.map(({ enabled, fps }) => ({ enabled, fps })) };
+}
+
+async function diagnosticsControl(req, res, account) {
+    const input = await requestBody(req);
+    const id = input?.deviceId;
+    if (typeof id !== 'string' || !uuid.test(id)
+        || !devices.all(account).some(device => device.id === id && device.role === 'vision')) {
+        return response(res, 404, { error: 'Yayıncı bulunamadı.' });
+    }
+    const socket = byDevice.get(deviceKey(account, id));
+    if (!socket?.visionOnline || !socket.controlState) {
+        return response(res, 409, { error: 'Vision çevrimdışı veya uzaktan kontrol için güncelleme gerekiyor.' });
+    }
+    const config = publisherConfig(input.config);
+    const hasPublishing = typeof input.publishing === 'boolean';
+    if (hasPublishing === Boolean(config) || config && !config.levels.some(level => level.enabled)) {
+        return response(res, 400, { error: 'Yayın ayarlarını ve seçili çözünürlükleri kontrol et.' });
+    }
+    if (socket.pendingControl) return response(res, 429, { error: 'Önceki yayın komutu işleniyor.' });
+    const result = await new Promise(resolve => {
+        const id = randomUUID();
+        const timer = setTimeout(() => socket.pendingControl?.complete(null), 6500);
+        socket.pendingControl = { id, complete: value => {
+            clearTimeout(timer);
+            socket.pendingControl = null;
+            resolve(value);
+        } };
+        send(socket, { type: 'diagnostics-control', id, ...(hasPublishing ? { publishing: input.publishing } : { config }) });
+    });
+    if (!result) return response(res, 504, { error: 'Vision komutu doğrulamadı. Cihaz durumunu yeniden kontrol et.' });
+    if (result.error) return response(res, 409, { error: result.error });
+    return response(res, 200, { control: result.state });
 }
 
 function send(socket, message) {
@@ -230,13 +275,32 @@ function end(id, reason = 'closed') {
 function handleMessage(socket, msg) {
     const { account, role } = socket.device;
     if (role === 'vision' && msg.type === 'ready') {
-        socket.ready = true;
+        socket.visionOnline = true;
+        socket.supportsControl = msg.control === true;
+        socket.ready = !socket.supportsControl || msg.publishing !== false;
         socket.supportsDiagnostics = msg.diagnostics === true;
         if (typeof msg.name === 'string' && msg.name.trim()) {
             db.prepare('UPDATE device SET name=? WHERE account=? AND id=?').run(msg.name.trim().slice(0, 60), account, socket.device.id);
         }
         presence(account);
         return send(socket, { type: 'ready' });
+    }
+    if (role === 'vision' && msg.type === 'diagnostics-control' && socket.visionOnline && socket.supportsControl) {
+        const config = publisherConfig(msg.config);
+        const validHeight = value => Number.isSafeInteger(value) && value >= 0 && value <= 16384;
+        if (!config || typeof msg.publishing !== 'boolean' || typeof msg.micAvailable !== 'boolean'
+            || !validHeight(msg.front) || !validHeight(msg.back)) return;
+        const state = { config, publishing: msg.publishing, micAvailable: msg.micAvailable, front: msg.front, back: msg.back };
+        socket.controlState = state;
+        if (socket.ready !== state.publishing) {
+            socket.ready = state.publishing;
+            if (!socket.ready) for (const [id, pair] of pairs) if (pair.vision === socket) end(id);
+            presence(account);
+        }
+        if (socket.pendingControl && msg.id === socket.pendingControl.id) {
+            socket.pendingControl.complete({ state, error: typeof msg.error === 'string' ? msg.error.slice(0, 180) : '' });
+        }
+        return;
     }
     if (role === 'vision' && msg.type === 'diagnostics-memory' && socket.supportsDiagnostics) {
         const { totalKiB, availableKiB, visionKiB, nativeKiB, viewers, lowMemory } = msg;
@@ -320,6 +384,7 @@ const server = createServer(async (req, res) => {
             }
             if (pathname === diagnosticsPath + '/status' && req.method === 'GET') return response(res, 200, { devices: diagnosticsStatus(session.account) });
             if (pathname === diagnosticsPath + '/log' && req.method === 'POST') return await diagnosticsLog(req, res, session.account);
+            if (pathname === diagnosticsPath + '/control' && req.method === 'POST') return await diagnosticsControl(req, res, session.account);
         }
         if (pathname === prefix + '/health' && req.method === 'GET') return response(res, 200, { status: 'ok' });
         if (pathname === prefix + '/register' && req.method === 'POST') return await signIn(req, res, true);
@@ -363,6 +428,7 @@ server.on('upgrade', (req, socket, head) => {
         });
         connection.on('close', (code, reason) => {
             connection.pendingDiagnosticLog?.complete(null);
+            connection.pendingControl?.complete(null);
             if (connection.memorySample && byDevice.get(key) === connection) {
                 saveSample.run(device.account, device.id, JSON.stringify(connection.memorySample));
             }

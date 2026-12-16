@@ -35,6 +35,8 @@ import java.util.concurrent.TimeUnit;
 
 public final class VisionService extends Service implements RtcPublisher.Signals {
     static final String STOP = "net.camvoryx.vision.STOP";
+    static final String RESUME = "net.camvoryx.vision.RESUME";
+    static final String SETTINGS = "net.camvoryx.vision.SETTINGS";
     static final String STATE = "net.camvoryx.vision.STATE";
     static JSONObject current = VisionStore.json("status", "off", "viewers", 0);
     private static final String CHANNEL = "vision.ready";
@@ -47,6 +49,10 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     private VisionStore store;
     private VisionStore.Config config;
     private FullFrameCamera.Lens lens;
+    private FullFrameCamera.Lens front;
+    private FullFrameCamera.Lens back;
+    private boolean paused;
+    private boolean microphoneArmed;
     private RtcPublisher publisher;
     private WebSocket socket;
     private PowerManager.WakeLock streamWakeLock;
@@ -107,7 +113,19 @@ public final class VisionService extends Service implements RtcPublisher.Signals
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (running) return START_STICKY;
+        if (running) {
+            if (intent != null && RESUME.equals(intent.getAction())) {
+                setPublishing(true);
+                publishControlState("", "");
+            } else if (intent != null && SETTINGS.equals(intent.getAction())) {
+                try {
+                    applyControl("", VisionStore.json("config", new JSONObject(intent.getStringExtra("config"))));
+                } catch (org.json.JSONException malformed) {
+                    VisionStore.log("Yayın ayarları okunamadı.");
+                }
+            }
+            return START_STICKY;
+        }
         store = new VisionStore(this);
         if (!store.prefs.getBoolean("armed", false) || store.token().isEmpty() ||
                 checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -116,10 +134,15 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         }
         try {
             config = new VisionStore.Config(new JSONObject(store.prefs.getString("config", "{}")));
-            lens = FullFrameCamera.find(this, config.facing);
+            front = FullFrameCamera.find(this, "front");
+            back = FullFrameCamera.find(this, "back");
+            lens = "front".equals(config.facing) ? front : back;
             if (lens == null) throw new IllegalStateException("Seçilen kamera bulunamadı.");
+            paused = store.prefs.getBoolean("publishPaused", false);
+            microphoneArmed = store.prefs.getBoolean("micArmed", config.mic)
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
             int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
-            if (config.mic) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            if (microphoneArmed) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
             NotificationManager notifications = getSystemService(NotificationManager.class);
             notifications.createNotificationChannel(new NotificationChannel(CHANNEL, "Camvoryx Vision yayını", NotificationManager.IMPORTANCE_LOW));
             startForeground(NOTIFICATION, notification("Ubuntu’ya bağlanıyor"), type);
@@ -167,7 +190,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
             @Override public void onOpen(WebSocket connection, Response response) {
                 handler.post(() -> {
                     if (socket != connection || !running) return;
-                    send(VisionStore.json("type", "ready", "name", store.name(), "diagnostics", true));
+                    send(VisionStore.json("type", "ready", "name", store.name(), "diagnostics", true, "control", true, "publishing", !paused));
                     handler.postDelayed(() -> {
                         if (socket == connection && !acknowledged) lost(connection, false, "hazır yanıtı zaman aşımı");
                     }, 12000);
@@ -218,10 +241,12 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                     tries = 0;
                     backoff = 0;
                     send(battery);
+                    publishControlState("", "");
                     VisionStore.log("Ubuntu hazır bağlantısı doğrulandı.");
                     statusChanged();
                 }
                 case "diagnostics-memory" -> { if (acknowledged) measureMemory(); }
+                case "diagnostics-control" -> { if (acknowledged && !id.isEmpty()) applyControl(id, event); }
                 case "diagnostics-log" -> {
                     if (!acknowledged || id.isEmpty()) return;
                     String log = VisionStore.logs();
@@ -234,7 +259,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                     statusChanged();
                 }
                 case "session" -> {
-                    if (!acknowledged) return;
+                    if (!acknowledged || paused) return;
                     if (publisher == null) {
                         publisher = new RtcPublisher(this, handler, config, lens, this);
                         publisher.battery(battery);
@@ -255,6 +280,51 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                 }
             }
         } catch (Exception malformed) { VisionStore.log("Sunucu mesajı işlenemedi."); }
+    }
+
+    private void setPublishing(boolean enabled) {
+        paused = !enabled;
+        store.prefs.edit().putBoolean("publishPaused", paused).apply();
+        if (paused && publisher != null) publisher.stopSessions();
+        statusChanged();
+    }
+
+    private void publishControlState(String id, String error) {
+        if (!acknowledged) return;
+        send(VisionStore.json("type", "diagnostics-control", "id", id, "error", error,
+                "publishing", !paused, "config", config.toJson(), "micAvailable", microphoneArmed,
+                "front", front == null ? 0 : front.maxHeight(), "back", back == null ? 0 : back.maxHeight()));
+    }
+
+    private void applyControl(String id, JSONObject event) {
+        String error = "";
+        JSONObject input = event.optJSONObject("config");
+        if (event.opt("publishing") instanceof Boolean enabled) {
+            setPublishing(enabled);
+        } else if (input != null) {
+            VisionStore.Config next = new VisionStore.Config(input);
+            FullFrameCamera.Lens selected = "front".equals(next.facing) ? front : back;
+            boolean mediaChanged = !config.facing.equals(next.facing) || config.mic != next.mic;
+            if (selected == null || next.levels.stream().noneMatch(level -> level.height() <= selected.maxHeight())) {
+                error = "Seçilen kameraya uygun en az bir çözünürlük seç.";
+            } else if (next.mic && (!microphoneArmed || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)) {
+                error = "Mikrofonu kullanmak için Vision’da izin verip yayını mikrofon açıkken başlat.";
+            } else if (mediaChanged && publisher != null && !publisher.idle()) {
+                error = "Kamera veya mikrofonu değiştirmek için yayını duraklat ve birkaç saniye sonra tekrar dene.";
+            } else {
+                if (mediaChanged) closePublisher();
+                config = next;
+                lens = selected;
+                if (publisher != null) publisher.updateQuality(next);
+                store.prefs.edit().putString("config", next.toJson().toString()).apply();
+                sendBroadcast(new Intent(STATE).setPackage(getPackageName()).putExtra("remoteConfig", next.toJson().toString()));
+            }
+        }
+        publishControlState(id, error);
+        if (id.isEmpty() && !error.isEmpty()) {
+            sendBroadcast(new Intent(STATE).setPackage(getPackageName())
+                    .putExtra("remoteConfig", config.toJson().toString()).putExtra("configError", error));
+        }
     }
 
     private void closePublisher() {
@@ -300,13 +370,13 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         int viewers = publisher == null ? 0 : publisher.viewers();
         keepStreamingAwake(running && viewers > 0 && thermal < PowerManager.THERMAL_STATUS_CRITICAL);
         String state = !running ? "off" : viewers != 0 ? "watching" : acknowledged ? "ready" : tries == 0 ? "connecting" : "reconnecting";
-        current = VisionStore.json("status", state, "viewers", viewers, "battery", battery,
+        current = VisionStore.json("status", state, "paused", paused, "viewers", viewers, "battery", battery,
                 "thermal", thermal, "backoff", backoff, "metrics", publisher == null ? "" : publisher.mediaSummary(), "error", error);
         sendBroadcast(new Intent(STATE).setPackage(getPackageName()));
         if (!running) return;
         String label = switch (state) {
             case "watching" -> viewers + " izleyici";
-            case "ready" -> "Hazır · Kamera kapalı";
+            case "ready" -> paused ? "Yayın duraklatıldı · Ubuntu’ya bağlı" : "Hazır · Kamera kapalı";
             case "reconnecting" -> "Ubuntu’ya yeniden bağlanıyor";
             default -> "Ubuntu’ya bağlanıyor";
         };

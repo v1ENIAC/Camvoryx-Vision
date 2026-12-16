@@ -14,6 +14,8 @@ let currentLogUrl;
 let sessionGeneration = 0;
 let logRequest = 0;
 const cards = new Map();
+const resolutions = [144, 240, 360, 480, 720, 1080, 1440, 2160];
+const fpsLimits = [15, 15, 24, 30, 30, 30, 15, 5];
 
 async function request(path, body) {
     const response = await fetch(root + path, body === undefined ? { cache: 'no-store' } : {
@@ -28,6 +30,149 @@ function node(tag, content) {
     const element = document.createElement(tag);
     if (content !== undefined) element.textContent = content;
     return element;
+}
+
+function select(label, options) {
+    const input = node('select');
+    for (const [value, name] of options) {
+        const option = node('option', name);
+        option.value = value;
+        input.append(option);
+    }
+    const field = node('label', label);
+    field.append(input);
+    return { field, input };
+}
+
+function createControls(deviceId) {
+    const section = node('section');
+    section.className = 'publisher-settings';
+    const heading = node('div');
+    heading.className = 'section-heading';
+    const toggle = node('button');
+    toggle.type = 'button';
+    heading.append(node('h3', 'Yayın ayarları'), toggle);
+    const stateText = node('p');
+    const form = node('form');
+    form.className = 'publisher-form';
+    const fields = node('fieldset');
+    const camera = select('Kamera', [['back', 'Arka kamera'], ['front', 'Ön kamera']]);
+    const profile = select('Bağlantı tipi', [['normal', 'Normal bağlantı'], ['slow', 'Yavaş bağlantı']]);
+    const mic = select('Ortam mikrofonu', [['off', 'Kapalı'], ['on', 'Açık']]);
+    const basics = node('div');
+    basics.className = 'publisher-options';
+    basics.append(camera.field, profile.field, mic.field);
+    const groups = node('div');
+    groups.className = 'publisher-options';
+    const rows = [];
+    for (const [title, start, end] of [['SD', 0, 4], ['HD', 4, 8]]) {
+        const group = node('fieldset');
+        group.className = 'quality-group';
+        group.append(node('legend', title));
+        for (let i = start; i < end; i++) {
+            const height = resolutions[i];
+            const label = node('label');
+            const enabled = node('input');
+            enabled.type = 'checkbox';
+            label.append(enabled, node('span', height + 'p'));
+            const fps = node('input');
+            fps.type = 'number';
+            fps.min = 1;
+            fps.max = fpsLimits[i];
+            fps.required = true;
+            fps.setAttribute('aria-label', height + 'p FPS');
+            const row = node('div');
+            row.className = 'quality-row';
+            row.append(label, fps, node('span', 'FPS'));
+            group.append(row);
+            rows.push({ row, enabled, fps, height });
+        }
+        groups.append(group);
+    }
+    const save = node('button', 'Ayarları uygula');
+    save.type = 'submit';
+    fields.append(basics, groups, save);
+    form.append(fields);
+    const feedback = node('p');
+    feedback.setAttribute('role', 'status');
+    section.append(heading, stateText, form, feedback);
+    let state;
+    let available = false;
+    let dirty = false;
+    let busy = false;
+
+    function setLimits() {
+        if (!state) return;
+        for (const { row, enabled, fps, height } of rows) {
+            const supported = height <= state[camera.input.value];
+            row.classList.toggle('unavailable', !supported);
+            enabled.disabled = !supported;
+            fps.disabled = !supported || !enabled.checked;
+        }
+    }
+
+    function sync(next, online) {
+        available = online && Boolean(next);
+        if (!busy || !available) state = next;
+        toggle.hidden = form.hidden = !available;
+        if (!available) {
+            stateText.textContent = online ? 'Uzaktan kontrol için Vision’ı güncelle.' : 'Vision bağlanınca yayın ayarları kullanılabilir.';
+            return;
+        }
+        toggle.disabled = fields.disabled = busy;
+        toggle.textContent = state.publishing ? 'Yayını duraklat' : 'Yayına izin ver';
+        stateText.textContent = state.publishing ? 'Vision izleyici bağlandığında kamerayı açar.' : 'Yayın duraklatıldı. Vision Ubuntu’ya bağlı.';
+        camera.input.options[0].disabled = state.back === 0;
+        camera.input.options[1].disabled = state.front === 0;
+        mic.input.options[1].disabled = !state.micAvailable;
+        if (!dirty && !busy) {
+            const config = state.config;
+            camera.input.value = config.camera;
+            profile.input.value = config.profile;
+            mic.input.value = config.mic ? 'on' : 'off';
+            rows.forEach(({ enabled, fps }, i) => {
+                enabled.checked = config.levels[i].enabled;
+                fps.value = config.levels[i].fps;
+            });
+        }
+        setLimits();
+    }
+
+    async function send(command) {
+        if (busy || !available) return;
+        busy = true;
+        sync(state, available);
+        feedback.textContent = 'Vision yanıtı bekleniyor…';
+        try {
+            const result = await request('/control', { deviceId, ...command });
+            state = result.control;
+            if (command.config) dirty = false;
+            feedback.textContent = command.config ? 'Vision ayarları uygulandı.'
+                : state.publishing ? 'Yayına izin verildi.' : 'Yayın duraklatıldı.';
+        } catch (error) {
+            feedback.textContent = error.message;
+        } finally {
+            busy = false;
+            sync(state, available);
+            refresh();
+        }
+    }
+
+    form.addEventListener('input', () => { dirty = true; setLimits(); });
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!state) return;
+        if (!rows.some(({ enabled }) => !enabled.disabled && enabled.checked)) {
+            feedback.textContent = 'Bu kameranın desteklediği en az bir çözünürlüğü seç.';
+            return;
+        }
+        send({ config: { camera: camera.input.value, mic: mic.input.value === 'on',
+            profile: profile.input.value, levels: rows.map(({ enabled, fps }) => ({
+                enabled: enabled.checked, fps: Number(fps.value)
+            })) } });
+    });
+    toggle.addEventListener('click', () => send({ publishing: !state.publishing }));
+    return { section, sync };
 }
 
 function setSession(active) {
@@ -71,8 +216,9 @@ function createCard(device) {
     meter.max = 100;
     meter.setAttribute('aria-label', 'Telefon RAM kullanımı');
     const timestamp = node('p');
-    card.append(heading, status, stats, meter, timestamp);
-    return { card, title, status, values, meter, timestamp };
+    const controls = createControls(device.id);
+    card.append(heading, status, stats, meter, timestamp, controls.section);
+    return { card, title, status, values, meter, timestamp, controls };
 }
 
 function render(devices) {
@@ -108,6 +254,7 @@ function render(devices) {
         card.meter.hidden = !sample;
         card.meter.value = used;
         card.timestamp.textContent = sample ? (fresh ? 'Ölçüm ' : 'Son kayıt ') + date.format(sample.at) : '';
+        card.controls.sync(device.control, device.online);
     }
 }
 

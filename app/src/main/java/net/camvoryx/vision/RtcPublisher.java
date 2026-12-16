@@ -52,7 +52,7 @@ final class RtcPublisher {
     private final Context context;
     private final Handler handler;
     private final Signals signals;
-    private final VisionStore.Config config;
+    private VisionStore.Config config;
     private final FullFrameCamera.Lens lens;
     private final ActivityManager memoryManager;
     private final ActivityManager.MemoryInfo memoryInfo = new ActivityManager.MemoryInfo();
@@ -149,6 +149,31 @@ final class RtcPublisher {
             levels.removeIf(level -> level.height() > ceiling);
         }
         return levels;
+    }
+
+    boolean idle() { return peers.isEmpty() && !cameraClosing; }
+
+    void stopSessions() {
+        for (String id : new ArrayList<>(peers.keySet())) end(id, false);
+    }
+
+    void updateQuality(VisionStore.Config next) {
+        config = next;
+        for (Peer peer : peers.values()) {
+            int previousHeight = peer.level().height();
+            List<VisionStore.Level> choices = ladder(peer.quality);
+            if (choices.isEmpty()) {
+                peer.quality = "sd".equals(peer.quality) ? "hd" : "sd";
+                choices = ladder(peer.quality);
+            }
+            peer.levels = choices;
+            peer.index = 0;
+            while (peer.index + 1 < choices.size() && choices.get(peer.index + 1).height() <= previousHeight) peer.index++;
+            if (config.slow) peer.index = 0;
+            peer.congested = peer.stable = 0;
+            peer.encodedLevel = null;
+        }
+        updateCapture();
     }
 
     private void checkMemory() {
@@ -610,7 +635,7 @@ final class RtcPublisher {
 
     void shutdown() {
         retired = true;
-        for (String id : new ArrayList<>(peers.keySet())) end(id, false);
+        stopSessions();
         if (!cameraClosing) releaseFactory();
         routeSpeaker(false);
     }

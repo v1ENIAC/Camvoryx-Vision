@@ -105,6 +105,49 @@ test('same-account battery, session teardown and the five-device quota', { timeo
         const liveLog = await requestLog.then(response => response.json());
         assert.equal(liveLog.source, 'live');
         assert.equal(liveLog.log, 'Camvoryx Vision fixture log');
+        const control = (command, headers = { Cookie: cookie }) => fetch(dashboard + '/control', {
+            method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: visionIdentity.deviceId, ...command })
+        });
+        assert.equal((await control({ publishing: false }, {})).status, 401);
+        assert.equal((await control({ publishing: false })).status, 409);
+        assert.equal((await control({ publishing: false, deviceId: rivalIdentity.deviceId })).status, 404);
+        const config = { camera: 'back', profile: 'normal', mic: false,
+            levels: Array.from({ length: 8 }, () => ({ enabled: true, fps: 2 })) };
+        const publishState = (id, publishing, configValue = config) => vision.send({
+            type: 'diagnostics-control', id, publishing, config: configValue, micAvailable: false, front: 1080, back: 2160
+        });
+        vision.send({ type: 'ready', diagnostics: true, control: true, publishing: true });
+        await vision.read(message => message.type === 'ready');
+        publishState('', true);
+        for (let i = 0; i < 30 && !(await status()).devices[0].control; i++) await delay(20);
+        assert.equal((await status()).devices[0].control.publishing, true);
+        assert.equal((await control({ config: { ...config, levels: [] } })).status, 400);
+        viewer.send({ type: 'watch', deviceId: visionIdentity.deviceId, quality: 'sd' });
+        const existing = await viewer.read(message => message.type === 'session');
+        await vision.read(message => message.type === 'session' && message.id === existing.id);
+        const pause = control({ publishing: false });
+        const pauseMessage = await vision.read(message => message.type === 'diagnostics-control');
+        assert.equal(pauseMessage.publishing, false);
+        publishState(pauseMessage.id, false);
+        const ended = await viewer.read(message => message.type === 'end' && message.id === existing.id);
+        assert.equal(ended.reason, 'closed');
+        await vision.read(message => message.type === 'end' && message.id === existing.id);
+        assert.equal((await pause).status, 200);
+        viewer.send({ type: 'watch', deviceId: visionIdentity.deviceId, quality: 'sd' });
+        await viewer.read(message => message.type === 'unavailable');
+        const paused = (await status()).devices[0];
+        assert.equal(paused.online, true);
+        assert.equal(paused.control.publishing, false);
+        const change = control({ config: { ...config, profile: 'slow' } });
+        const changeMessage = await vision.read(message => message.type === 'diagnostics-control');
+        assert.equal(changeMessage.config.profile, 'slow');
+        publishState(changeMessage.id, false, changeMessage.config);
+        assert.equal((await (await change).json()).control.config.profile, 'slow');
+        const resume = control({ publishing: true });
+        const resumeMessage = await vision.read(message => message.type === 'diagnostics-control');
+        publishState(resumeMessage.id, true, changeMessage.config);
+        assert.equal((await (await resume).json()).control.publishing, true);
         await fetch(dashboard + '/logout', { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: '{}' });
         assert.equal((await fetch(dashboard + '/status', { headers: { Cookie: cookie } })).status, 401);
         rival.send({ type: 'watch', deviceId: visionIdentity.deviceId, quality: 'hd' });

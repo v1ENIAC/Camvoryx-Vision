@@ -26,6 +26,12 @@ JDK 17 veya 21 ve Android SDK 35 ile `./gradlew :app:assembleDebug` çalıştır
 - Vision 0.2.0, veri kanalında `flash`, `listen` ve `talk` komutlarını Boolean `enabled` alanıyla alır. `quality` komutunun `quality` alanı `sd` veya `hd` olur. `controls` yanıtı mevcut yetenekleri, etkin durumları ve Vision’ın kullandığı kalite grubunu bildirir. Watcher iki yönlü ses için `sendrecv` müzakeresi yapar. Vision ortam mikrofonunu ancak yerel ayar izin veriyorsa ve en az bir izleyici dinliyorsa açar.
 - Watcher, görüntüyü gösterirken görüntü oranını koruyarak sığdırır. Bu davranış Vision’ın ilettiği tam kadrajın izleme alanında korunmasını sağlar.
 
+## Canlı tanılama ve yayın kontrolü
+
+Yapılandırılmış tanılama hesabıyla panelden Vision cihazının RAM ölçümleri, logları ve yayın ayarları açılır. Vision 0.2.9 ve sonrasında bağlantı tipi, SD ve HD çözünürlükleri ve FPS değerleri aktif yayında uygulanabilir. Kamera ve mikrofon değişikliği için oturumun kapanması gerekir. Mikrofon izni ve kullanımı önce Vision’da etkinleştirilir.
+
+**Yayını duraklat** izleyicileri ayırır ve Vision’ı Ubuntu’ya bağlı tutar. **Yayına izin ver** cihazı yeniden izlenebilir yapar. Kamera, bir izleyici bağlandığında açılır.
+
 ## GitHub güncellemesi
 
 Vision, `v1ENIAC/Camvoryx-Vision` deposundaki son kararlı GitHub Release’i kullanır. Sürüme imzalı Vision APK’sı ve `vision-update.json` yüklenir. Manifest `packageName`, artan `versionCode`, `versionName`, doğrudan GitHub `apkUrl` ve `sha256` alanlarını içerir. Uygulama paketi indirdikten sonra özeti, paket kimliğini, sürüm numarasını ve imzayı denetler.

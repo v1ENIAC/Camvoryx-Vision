@@ -59,7 +59,15 @@ public final class MainActivity extends Activity {
         }
     };
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) { renderState(); }
+        @Override public void onReceive(Context context, Intent intent) {
+            renderState();
+            String config = intent.getStringExtra("remoteConfig");
+            if (config != null) {
+                try { event("publishConfig", new JSONObject(config)); } catch (org.json.JSONException ignored) { }
+            }
+            String error = intent.getStringExtra("configError");
+            if (error != null) event("message", VisionStore.json("text", error));
+        }
     };
 
     @Override public void onCreate(Bundle state) {
@@ -190,9 +198,14 @@ public final class MainActivity extends Activity {
             case "save" -> {
                 String name = input.optString("name").trim();
                 if (!name.isEmpty() && name.length() <= 60) store.prefs.edit().putString("name", name).apply();
-                store.prefs.edit().putString("config", input.toString()).apply();
+                if ("off".equals(VisionService.current.optString("status"))) {
+                    store.prefs.edit().putString("config", input.toString()).apply();
+                } else {
+                    startService(new Intent(this, VisionService.class).setAction(VisionService.SETTINGS).putExtra("config", input.toString()));
+                }
             }
-            case "start" -> startPublisher(input);
+            case "start" -> startPublisher(input, false);
+            case "resume" -> startService(new Intent(this, VisionService.class).setAction(VisionService.RESUME));
             case "stop" -> {
                 store.prefs.edit().putBoolean("armed", false).apply();
                 startService(new Intent(this, VisionService.class).setAction(VisionService.STOP));
@@ -230,7 +243,7 @@ public final class MainActivity extends Activity {
         if (!store.token().isEmpty()) {
             if (store.prefs.getBoolean("armed", false) && "off".equals(VisionService.current.optString("status")) && !checkedResume) {
                 checkedResume = true;
-                startPublisher(config);
+                startPublisher(config, true);
             }
             scheduleVersionCheck();
         }
@@ -262,7 +275,7 @@ public final class MainActivity extends Activity {
         return message != null && message.matches("[A-ZÇĞİÖŞÜ].{4,100}[.!]") ? message : fallback;
     }
 
-    private void startPublisher(JSONObject data) {
+    private void startPublisher(JSONObject data, boolean restoring) {
         VisionStore.Config config = new VisionStore.Config(data);
         if (!allowed(Manifest.permission.CAMERA) || (config.mic && !allowed(Manifest.permission.RECORD_AUDIO))) {
             event("message", VisionStore.json("text", "Kamera ve seçiliyse mikrofon iznini tamamla."));
@@ -274,8 +287,11 @@ public final class MainActivity extends Activity {
             return;
         }
         String name = data.optString("name", store.name()).trim();
-        store.prefs.edit().putString("config", data.toString()).putString("name", name.isEmpty() ? store.name() : name.substring(0, Math.min(60, name.length())))
-                .putBoolean("armed", true).commit();
+        var prefs = store.prefs.edit().putString("config", data.toString())
+                .putString("name", name.isEmpty() ? store.name() : name.substring(0, Math.min(60, name.length())))
+                .putBoolean("armed", true);
+        if (!restoring) prefs.putBoolean("publishPaused", false).putBoolean("micArmed", config.mic);
+        prefs.commit();
         try {
             event("state", VisionStore.json("status", "connecting", "viewers", 0));
             startForegroundService(new Intent(this, VisionService.class));
@@ -356,7 +372,12 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         if (web != null) { web.onResume(); web.resumeTimers(); }
-        if (pageReady) { permissionStatus(); renderState(); }
+        if (pageReady) {
+            try { event("publishConfig", new JSONObject(store.prefs.getString("config", "{}"))); }
+            catch (org.json.JSONException ignored) { }
+            permissionStatus();
+            renderState();
+        }
     }
 
     @Override protected void onPause() {

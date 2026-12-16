@@ -106,18 +106,22 @@ final class VisionStore {
         final boolean mic;
         final boolean slow;
         final List<Level> levels = new ArrayList<>();
+        final JSONArray rows = new JSONArray();
 
         Config(JSONObject input) {
             facing = "front".equals(input.optString("camera")) ? "front" : "back";
             mic = input.optBoolean("mic", false);
             slow = "slow".equals(input.optString("profile"));
-            JSONArray rows = input.optJSONArray("levels");
+            JSONArray inputRows = input.optJSONArray("levels");
             for (int i = 0; i < RESOLUTIONS.length; i++) {
-                JSONObject row = rows == null ? null : rows.optJSONObject(i);
+                JSONObject row = inputRows == null ? null : inputRows.optJSONObject(i);
                 boolean enabled = row == null ? (i != 1 && i < 6) : row.optBoolean("enabled");
-                if (enabled) levels.add(new Level(RESOLUTIONS[i], row == null ? DEFAULT_FPS[i] :
-                        Math.max(1, Math.min(FPS_LIMIT[i], row.optInt("fps", DEFAULT_FPS[i])))));
+                int fps = row == null ? DEFAULT_FPS[i] : Math.max(1, Math.min(FPS_LIMIT[i], row.optInt("fps", DEFAULT_FPS[i])));
+                rows.put(json("enabled", enabled, "fps", fps));
+                if (enabled) levels.add(new Level(RESOLUTIONS[i], fps));
             }
         }
+
+        JSONObject toJson() { return json("camera", facing, "mic", mic, "profile", slow ? "slow" : "normal", "levels", rows); }
     }
 }
