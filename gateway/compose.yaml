@@ -6,6 +6,9 @@ services:
     init: true
     read_only: true
     cap_drop: [ALL]
+    env_file:
+      - path: ./reports.env
+        required: false
     security_opt: [no-new-privileges:true]
     ports: ["127.0.0.1:18741:18741"]
     volumes: [accounts:/app/data]

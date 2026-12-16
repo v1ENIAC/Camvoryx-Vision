@@ -69,6 +69,11 @@ public final class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
         web.addJavascriptInterface(new Bridge(), "Android");
         web.setWebViewClient(new WebViewClient() {
+            @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                IncidentReports.record("renderer", detail.didCrash() ? "Arayüz işlemi çöktü." : "Android, arayüz işlemini kapattı.");
+                finish();
+                return true;
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return !(ORIGIN + "/").equals(request.getUrl().toString());
             }
@@ -147,7 +152,8 @@ public final class MainActivity extends Activity {
             case "logout" -> {
                 String token = store.token();
                 store.signOut();
-                stopService(new Intent(this, VisionService.class));
+                IncidentReports.signedOut();
+                startService(new Intent(this, VisionService.class).setAction(VisionService.STOP));
                 worker.execute(() -> {
                     try { Gateway.post("/logout", VisionStore.json(), token); } catch (Exception ignored) { }
                 });
@@ -161,7 +167,7 @@ public final class MainActivity extends Activity {
             case "start" -> startPublisher(input);
             case "stop" -> {
                 store.prefs.edit().putBoolean("armed", false).apply();
-                stopService(new Intent(this, VisionService.class));
+                startService(new Intent(this, VisionService.class).setAction(VisionService.STOP));
                 event("state", VisionStore.json("status", "off", "viewers", 0));
             }
             case "permission" -> ask(input.optString("id"));
@@ -209,6 +215,7 @@ public final class MainActivity extends Activity {
                         VisionStore.json("username", data.optString("username"), "password", data.optString("password"),
                                 "role", "vision", "deviceId", store.deviceId(), "name", name.isEmpty() ? store.name() : name), "");
                 store.login(result);
+                IncidentReports.signedIn();
                 runOnUiThread(this::initializeUi);
             } catch (Exception failure) {
                 runOnUiThread(() -> event("message", VisionStore.json("text", publicError(failure, "Sunucuya bağlanılamadı."))));

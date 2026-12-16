@@ -5,12 +5,15 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
+import { reportMailer, reportQueue } from './reports.mjs';
 
 const scrypt = promisify(derive);
 const dbPath = resolve(process.env.CAMVORYX_DB || 'data/camvoryx.sqlite');
 const prefix = (process.env.CAMVORYX_PREFIX || '/camvoryx-api').replace(/\/$/, '');
 mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(dbPath);
+const reportOwner = process.env.CAMVORYX_REPORT_ACCOUNT?.trim().toLowerCase();
+const queueReport = reportQueue(db, reportOwner, reportMailer(db));
 db.exec(`
   PRAGMA journal_mode=WAL;
   PRAGMA foreign_keys=ON;
@@ -39,13 +42,13 @@ function response(res, status, body) {
     res.end(JSON.stringify(body));
 }
 
-async function requestBody(req) {
+async function requestBody(req, limit = 4096) {
     if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) throw new Error('JSON bekleniyor.');
     const chunks = [];
     let length = 0;
     for await (const chunk of req) {
         length += chunk.length;
-        if (length > 4096) throw new Error('İstek çok büyük.');
+        if (length > limit) throw new Error('İstek çok büyük.');
         chunks.push(chunk);
     }
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -164,7 +167,9 @@ function handleMessage(socket, msg) {
     }
     const pair = pairs.get(msg.id);
     if (!pair || (pair.watcher !== socket && pair.vision !== socket)) return;
-    if (msg.type === 'end') return end(msg.id);
+    if (msg.type === 'end') {
+        return end(msg.id, pair.vision === socket && msg.reason === 'publisher-error' ? 'publisher-error' : 'closed');
+    }
     if (msg.type === 'connected' && pair.vision === socket) { pair.connected = true; return; }
     const target = pair.vision === socket ? pair.watcher : pair.vision;
     if (msg.type === 'offer' && pair.watcher === socket && typeof msg.sdp === 'string' && msg.sdp.length <= 32000 ||
@@ -184,11 +189,18 @@ const server = createServer(async (req, res) => {
         if (pathname === prefix + '/health' && req.method === 'GET') return response(res, 200, { status: 'ok' });
         if (pathname === prefix + '/register' && req.method === 'POST') return await signIn(req, res, true);
         if (pathname === prefix + '/login' && req.method === 'POST') return await signIn(req, res, false);
+        if (pathname === prefix + '/report' && req.method === 'POST') {
+            const device = auth(req);
+            if (!device) return response(res, 401, {});
+            if (reportOwner && device.username !== reportOwner) return response(res, 403, {});
+            if (!queueReport) return response(res, 503, {});
+            return response(res, queueReport(device, await requestBody(req, 24000)), {});
+        }
         if (pathname === prefix + '/logout' && req.method === 'POST') {
             const device = auth(req);
             if (device) {
                 remove.run(device.account, device.id, device.token);
-                byDevice.get(deviceKey(device.account, device.id))?.terminate();
+                byDevice.get(deviceKey(device.account, device.id))?.close(1000, 'logout');
             }
             return response(res, 200, {});
         }
@@ -214,8 +226,11 @@ server.on('upgrade', (req, socket, head) => {
             if (binary) return connection.close(1003);
             try { handleMessage(connection, JSON.parse(payload.toString('utf8'))); } catch { connection.close(1008); }
         });
-        connection.on('close', () => {
-            for (const [id, pair] of pairs) if (pair.vision === connection || pair.watcher === connection) end(id);
+        connection.on('close', (code, reason) => {
+            const normal = code === 1000 && ['stopped', 'watcher idle', 'refresh', 'logout'].includes(reason.toString());
+            for (const [id, pair] of pairs) {
+                if (pair.vision === connection || pair.watcher === connection) end(id, normal ? 'closed' : 'peer-lost');
+            }
             if (byDevice.get(key) === connection) byDevice.delete(key);
             presence(device.account);
         });

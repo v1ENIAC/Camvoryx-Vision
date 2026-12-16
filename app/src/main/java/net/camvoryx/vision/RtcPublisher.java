@@ -118,7 +118,11 @@ final class RtcPublisher {
             group = "sd".equals(group) ? "hd" : "sd";
             levels = ladder(group);
         }
-        if (levels.isEmpty()) { signals.send(VisionStore.json("type", "end", "id", id)); return; }
+        if (levels.isEmpty()) {
+            IncidentReports.record("stream", "İstenen yayın için etkin kamera profili bulunamadı.");
+            signals.send(VisionStore.json("type", "end", "id", id, "reason", "publisher-error"));
+            return;
+        }
         peers.put(id, new Peer(id, group, levels, startingLevel(levels, group)));
         handler.postDelayed(() -> {
             Peer peer = peers.get(id);
@@ -580,7 +584,10 @@ final class RtcPublisher {
     void end(String id, boolean notify) {
         Peer peer = peers.remove(id);
         if (peer == null) return;
-        if (notify) signals.send(VisionStore.json("type", "end", "id", id));
+        if (notify) {
+            IncidentReports.record("stream", "Vision WebRTC oturumu beklenmedik şekilde sona erdi.");
+            signals.send(VisionStore.json("type", "end", "id", id, "reason", "publisher-error"));
+        }
         if (peer.battery != null) peer.battery.dispose();
         if (peer.connection != null) peer.connection.dispose();
         if (peer.ambient != null) peer.ambient.dispose();

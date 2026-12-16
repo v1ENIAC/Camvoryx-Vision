@@ -50,6 +50,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     private int thermal;
     private boolean acknowledged;
     private boolean running;
+    private boolean stopRequested;
     private JSONObject battery = VisionStore.json("type", "battery", "percent", JSONObject.NULL, "charging", false);
     private String error = "";
     private final BroadcastReceiver deviceReceiver = new BroadcastReceiver() {
@@ -81,6 +82,10 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         }
     };
     private final PowerManager.OnThermalStatusChangedListener thermalListener = status -> {
+        if (thermal < PowerManager.THERMAL_STATUS_CRITICAL && status >= PowerManager.THERMAL_STATUS_CRITICAL
+                && publisher != null && publisher.viewers() > 0) {
+            IncidentReports.record("thermal", "Isı sınırı nedeniyle kamera duraklatıldı.");
+        }
         thermal = status;
         if (publisher != null) publisher.setThermal(status);
         statusChanged();
@@ -90,6 +95,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (STOP.equals(intent == null ? null : intent.getAction())) {
+            stopRequested = true;
             if (store == null) store = new VisionStore(this);
             store.prefs.edit().putBoolean("armed", false).apply();
             stopSelf();
@@ -114,6 +120,8 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         } catch (Exception failure) {
             store.prefs.edit().putBoolean("armed", false).apply();
             error = "Yayın başlatılamadı. Kamera ve mikrofon izinlerini kontrol et.";
+            VisionStore.log(error);
+            IncidentReports.record("service", "Yayın servisi başlatılamadı: " + failure.getClass().getSimpleName());
             statusChanged();
             stopSelf();
             return START_NOT_STICKY;
@@ -182,8 +190,10 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         socket = null;
         previous.cancel();
         acknowledged = false;
+        boolean wasWatching = publisher != null && publisher.viewers() > 0;
         closePublisher();
         VisionStore.log("Ubuntu kontrol bağlantısı koptu (" + cause + ").");
+        if (wasWatching || tries == 0) IncidentReports.record("connection", "Ubuntu kontrol bağlantısı koptu (" + cause + ").");
         if (unauthorized) error = "Cihaz oturumu doğrulanamadı. Hesap ayarlarını kontrol et.";
         backoff = Math.min(120, 2 << Math.min(6, tries++));
         handler.removeCallbacks(reconnect);
@@ -220,7 +230,15 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                 }
                 case "offer" -> { if (publisher != null) publisher.offer(id, event.optString("sdp")); }
                 case "ice" -> { if (publisher != null) publisher.ice(id, event.optJSONObject("candidate")); }
-                case "end" -> { if (publisher != null) publisher.end(id, false); }
+                case "end" -> {
+                    if (publisher != null) {
+                        String reason = event.optString("reason");
+                        if ("peer-lost".equals(reason) || "timeout".equals(reason)) {
+                            IncidentReports.record("stream", "Sunucu yayın oturumunun beklenmedik şekilde kapandığını bildirdi.");
+                        }
+                        publisher.end(id, false);
+                    }
+                }
             }
         } catch (Exception malformed) { VisionStore.log("Sunucu mesajı işlenemedi."); }
     }
@@ -270,9 +288,13 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     @Override public void onDestroy() {
         boolean wasRunning = running;
         running = false;
+        if (wasRunning && !stopRequested) IncidentReports.record("service", "Android, Vision yayın servisini durdurdu.");
         keepStreamingAwake(false);
         handler.removeCallbacks(reconnect);
-        if (socket != null) { socket.close(1000, "stopped"); socket = null; }
+        if (socket != null) {
+            socket.close(stopRequested ? 1000 : 1011, stopRequested ? "stopped" : "service ended");
+            socket = null;
+        }
         closePublisher();
         if (wasRunning) {
             unregisterReceiver(deviceReceiver);

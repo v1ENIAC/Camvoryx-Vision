@@ -8,6 +8,7 @@ import java.time.Instant;
 public final class VisionApplication extends Application {
     @Override public void onCreate() {
         super.onCreate();
+        IncidentReports.start(this);
         new Thread(this::recordLastExit, "camvoryx-exit-info").start();
     }
 

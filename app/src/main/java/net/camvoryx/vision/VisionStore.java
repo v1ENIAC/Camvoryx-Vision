@@ -86,6 +86,7 @@ final class VisionStore {
     static synchronized void log(String text) {
         if (logs.size() == 250) logs.removeFirst();
         logs.addLast(Instant.now() + " " + text);
+        IncidentReports.checkpoint(VisionStore::logs);
     }
 
     static synchronized String logs() { return String.join("\n", logs); }

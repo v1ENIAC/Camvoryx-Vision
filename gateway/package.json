@@ -4,5 +4,5 @@
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": { "start": "node server.mjs", "test": "node --test" },
-  "dependencies": { "ws": "8.23.2" }
+  "dependencies": { "nodemailer": "10.6.7", "ws": "8.23.2" }
 }
