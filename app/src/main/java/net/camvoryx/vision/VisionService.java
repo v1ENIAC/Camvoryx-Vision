@@ -1,6 +1,7 @@
 package net.camvoryx.vision;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -43,6 +44,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     private FullFrameCamera.Lens lens;
     private RtcPublisher publisher;
     private WebSocket socket;
+    private PowerManager.WakeLock streamWakeLock;
     private int tries;
     private int backoff;
     private int thermal;
@@ -50,8 +52,15 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     private boolean running;
     private JSONObject battery = VisionStore.json("type", "battery", "percent", JSONObject.NULL, "charging", false);
     private String error = "";
-    private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver deviceReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)) {
+                int viewers = publisher == null ? 0 : publisher.viewers();
+                VisionStore.log((Intent.ACTION_SCREEN_OFF.equals(action) ? "Ekran kapandı" : "Ekran açıldı")
+                        + ". İzleyici: " + viewers + ", Ubuntu bağlantısı: " + (acknowledged ? "hazır" : "hazır değil") + ".");
+                return;
+            }
             int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
             Object percent = level < 0 || scale <= 0 ? JSONObject.NULL : Math.min(100, Math.round(100f * level / scale));
@@ -110,11 +119,15 @@ public final class VisionService extends Service implements RtcPublisher.Signals
             return START_NOT_STICKY;
         }
         running = true;
-        IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(batteryReceiver, filter);
-        getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(network);
         PowerManager power = getSystemService(PowerManager.class);
+        streamWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Camvoryx:VisionStream");
+        streamWakeLock.setReferenceCounted(false);
+        IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(deviceReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(deviceReceiver, filter);
+        getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(network);
         thermal = power.getCurrentThermalStatus();
         power.addThermalStatusListener(getMainExecutor(), thermalListener);
         connect();
@@ -141,29 +154,36 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                 handler.post(() -> {
                     if (socket != connection || !running) return;
                     send(VisionStore.json("type", "ready", "name", store.name()));
-                    handler.postDelayed(() -> { if (socket == connection && !acknowledged) lost(connection, false); }, 12000);
+                    handler.postDelayed(() -> {
+                        if (socket == connection && !acknowledged) lost(connection, false, "hazır yanıtı zaman aşımı");
+                    }, 12000);
                 });
             }
             @Override public void onMessage(WebSocket connection, String text) {
                 handler.post(() -> { if (socket == connection && running) message(text); });
             }
-            @Override public void onClosed(WebSocket connection, int code, String reason) { handler.post(() -> lost(connection, false)); }
-            @Override public void onClosing(WebSocket connection, int code, String reason) { handler.post(() -> lost(connection, false)); }
+            @Override public void onClosed(WebSocket connection, int code, String reason) {
+                handler.post(() -> lost(connection, false, "WebSocket " + code));
+            }
+            @Override public void onClosing(WebSocket connection, int code, String reason) {
+                handler.post(() -> lost(connection, false, "WebSocket " + code));
+            }
             @Override public void onFailure(WebSocket connection, Throwable failure, Response response) {
                 boolean unauthorized = response != null && response.code() == 401;
-                handler.post(() -> lost(connection, unauthorized));
+                String cause = response == null ? failure.getClass().getSimpleName() : "HTTP " + response.code();
+                handler.post(() -> lost(connection, unauthorized, cause));
             }
         });
         statusChanged();
     }
 
-    private void lost(WebSocket previous, boolean unauthorized) {
+    private void lost(WebSocket previous, boolean unauthorized, String cause) {
         if (previous != socket || !running) return;
         socket = null;
         previous.cancel();
         acknowledged = false;
         closePublisher();
-        VisionStore.log("Ubuntu kontrol bağlantısı koptu.");
+        VisionStore.log("Ubuntu kontrol bağlantısı koptu (" + cause + ").");
         if (unauthorized) error = "Cihaz oturumu doğrulanamadı. Hesap ayarlarını kontrol et.";
         backoff = Math.min(120, 2 << Math.min(6, tries++));
         handler.removeCallbacks(reconnect);
@@ -217,6 +237,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
 
     @Override public void statusChanged() {
         int viewers = publisher == null ? 0 : publisher.viewers();
+        keepStreamingAwake(running && viewers > 0 && thermal < PowerManager.THERMAL_STATUS_CRITICAL);
         String state = !running ? "off" : viewers != 0 ? "watching" : acknowledged ? "ready" : tries == 0 ? "connecting" : "reconnecting";
         current = VisionStore.json("status", state, "viewers", viewers, "battery", battery,
                 "thermal", thermal, "backoff", backoff, "metrics", publisher == null ? "" : publisher.mediaSummary(), "error", error);
@@ -231,14 +252,23 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(label));
     }
 
+    // The foreground stream may run indefinitely. The last viewer leaving or service teardown releases the lock.
+    @SuppressLint("WakelockTimeout")
+    private void keepStreamingAwake(boolean streaming) {
+        if (streamWakeLock == null || streaming == streamWakeLock.isHeld()) return;
+        if (streaming) streamWakeLock.acquire();
+        else streamWakeLock.release();
+    }
+
     @Override public void onDestroy() {
         boolean wasRunning = running;
         running = false;
+        keepStreamingAwake(false);
         handler.removeCallbacks(reconnect);
         if (socket != null) { socket.close(1000, "stopped"); socket = null; }
         closePublisher();
         if (wasRunning) {
-            unregisterReceiver(batteryReceiver);
+            unregisterReceiver(deviceReceiver);
             getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
             getSystemService(PowerManager.class).removeThermalStatusListener(thermalListener);
         }
