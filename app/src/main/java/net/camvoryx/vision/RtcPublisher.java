@@ -8,6 +8,7 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Size;
 import org.json.JSONObject;
 import org.webrtc.AudioSource;
@@ -96,7 +97,14 @@ final class RtcPublisher {
             initialized = true;
         }
         egl = EglBase.create();
-        audioDevice = JavaAudioDeviceModule.builder(context).createAudioDeviceModule();
+        audioDevice = JavaAudioDeviceModule.builder(context)
+                .setAudioBufferCallback((buffer, audioFormat, channels, sampleRate, bytesRead, captureTimeNs) -> {
+                    // Synthetic silence has no blocking AudioRecord.read to pace its 10 ms frames.
+                    // Pace it before WebRTC sends it to native code, without opening the microphone.
+                    if (bytesRead == 0) SystemClock.sleep(10);
+                    return captureTimeNs;
+                })
+                .createAudioDeviceModule();
         audioDevice.setAudioRecordEnabled(false);
         audioDevice.setSpeakerMute(true);
         factory = PeerConnectionFactory.builder().setAudioDeviceModule(audioDevice)
