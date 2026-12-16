@@ -1,0 +1,249 @@
+package net.camvoryx.vision;
+
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.WebSocket;
+import okhttp3.WebSocketListener;
+import org.json.JSONObject;
+import java.util.concurrent.TimeUnit;
+
+public final class VisionService extends Service implements RtcPublisher.Signals {
+    static final String STOP = "net.camvoryx.vision.STOP";
+    static final String STATE = "net.camvoryx.vision.STATE";
+    static JSONObject current = VisionStore.json("status", "off", "viewers", 0);
+    private static final String CHANNEL = "vision.ready";
+    private static final int NOTIFICATION = 14;
+    private static final OkHttpClient SIGNAL = Gateway.HTTP.newBuilder()
+            .readTimeout(0, TimeUnit.SECONDS).pingInterval(45, TimeUnit.SECONDS).build();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable reconnect = this::connect;
+    private VisionStore store;
+    private VisionStore.Config config;
+    private FullFrameCamera.Lens lens;
+    private RtcPublisher publisher;
+    private WebSocket socket;
+    private int tries;
+    private int backoff;
+    private int thermal;
+    private boolean acknowledged;
+    private boolean running;
+    private JSONObject battery = VisionStore.json("type", "battery", "percent", JSONObject.NULL, "charging", false);
+    private String error = "";
+    private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            Object percent = level < 0 || scale <= 0 ? JSONObject.NULL : Math.min(100, Math.round(100f * level / scale));
+            boolean charging = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            JSONObject next = VisionStore.json("type", "battery", "percent", percent, "charging", charging);
+            if (next.toString().equals(battery.toString())) return;
+            battery = next;
+            if (publisher != null) publisher.battery(next);
+            if (acknowledged) send(next);
+            statusChanged();
+        }
+    };
+    private final ConnectivityManager.NetworkCallback network = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network value) {
+            handler.post(() -> {
+                if (running && socket == null) { handler.removeCallbacks(reconnect); connect(); }
+            });
+        }
+    };
+    private final PowerManager.OnThermalStatusChangedListener thermalListener = status -> {
+        thermal = status;
+        if (publisher != null) publisher.setThermal(status);
+        statusChanged();
+    };
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (STOP.equals(intent == null ? null : intent.getAction())) {
+            if (store == null) store = new VisionStore(this);
+            store.prefs.edit().putBoolean("armed", false).apply();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (running) return START_STICKY;
+        store = new VisionStore(this);
+        if (!store.prefs.getBoolean("armed", false) || store.token().isEmpty() ||
+                checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        try {
+            config = new VisionStore.Config(new JSONObject(store.prefs.getString("config", "{}")));
+            lens = FullFrameCamera.find(this, config.facing);
+            if (lens == null) throw new IllegalStateException("Seçilen kamera bulunamadı.");
+            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            if (config.mic) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            NotificationManager notifications = getSystemService(NotificationManager.class);
+            notifications.createNotificationChannel(new NotificationChannel(CHANNEL, "Camvoryx Vision yayını", NotificationManager.IMPORTANCE_LOW));
+            startForeground(NOTIFICATION, notification("Ubuntu’ya bağlanıyor"), type);
+        } catch (Exception failure) {
+            store.prefs.edit().putBoolean("armed", false).apply();
+            error = "Yayın başlatılamadı. Kamera ve mikrofon izinlerini kontrol et.";
+            statusChanged();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        running = true;
+        IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(batteryReceiver, filter);
+        getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(network);
+        PowerManager power = getSystemService(PowerManager.class);
+        thermal = power.getCurrentThermalStatus();
+        power.addThermalStatusListener(getMainExecutor(), thermalListener);
+        connect();
+        return START_STICKY;
+    }
+
+    private Notification notification(String text) {
+        int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent content = PendingIntent.getActivity(this, 1, new Intent(this, MainActivity.class), immutable);
+        PendingIntent stop = PendingIntent.getService(this, 2, new Intent(this, VisionService.class).setAction(STOP), immutable);
+        return new Notification.Builder(this, CHANNEL).setContentTitle("Camvoryx Vision").setContentText(text)
+                .setSmallIcon(R.drawable.camvoryx).setOngoing(true).setOnlyAlertOnce(true).setContentIntent(content)
+                .addAction(new Notification.Action.Builder(null, "Yayını durdur", stop).build()).build();
+    }
+
+    private void connect() {
+        if (!running || socket != null) return;
+        String token = store.token();
+        if (token.isEmpty()) { stopSelf(); return; }
+        Request request = new Request.Builder().url(BuildConfig.GATEWAY + "/signal")
+                .header("Authorization", "Bearer " + token).build();
+        socket = SIGNAL.newWebSocket(request, new WebSocketListener() {
+            @Override public void onOpen(WebSocket connection, Response response) {
+                handler.post(() -> {
+                    if (socket != connection || !running) return;
+                    send(VisionStore.json("type", "ready", "name", store.name()));
+                    handler.postDelayed(() -> { if (socket == connection && !acknowledged) lost(connection, false); }, 12000);
+                });
+            }
+            @Override public void onMessage(WebSocket connection, String text) {
+                handler.post(() -> { if (socket == connection && running) message(text); });
+            }
+            @Override public void onClosed(WebSocket connection, int code, String reason) { handler.post(() -> lost(connection, false)); }
+            @Override public void onClosing(WebSocket connection, int code, String reason) { handler.post(() -> lost(connection, false)); }
+            @Override public void onFailure(WebSocket connection, Throwable failure, Response response) {
+                boolean unauthorized = response != null && response.code() == 401;
+                handler.post(() -> lost(connection, unauthorized));
+            }
+        });
+        statusChanged();
+    }
+
+    private void lost(WebSocket previous, boolean unauthorized) {
+        if (previous != socket || !running) return;
+        socket = null;
+        previous.cancel();
+        acknowledged = false;
+        closePublisher();
+        VisionStore.log("Ubuntu kontrol bağlantısı koptu.");
+        if (unauthorized) error = "Cihaz oturumu doğrulanamadı. Hesap ayarlarını kontrol et.";
+        backoff = Math.min(120, 2 << Math.min(6, tries++));
+        handler.removeCallbacks(reconnect);
+        handler.postDelayed(reconnect, backoff * 1000L);
+        statusChanged();
+    }
+
+    private void message(String text) {
+        try {
+            JSONObject event = new JSONObject(text);
+            String id = event.optString("id");
+            switch (event.optString("type")) {
+                case "ready" -> {
+                    acknowledged = true;
+                    error = "";
+                    tries = 0;
+                    backoff = 0;
+                    send(battery);
+                    VisionStore.log("Ubuntu hazır bağlantısı doğrulandı.");
+                    statusChanged();
+                }
+                case "deviceCount" -> {
+                    store.prefs.edit().putInt("deviceCount", event.optInt("count")).apply();
+                    statusChanged();
+                }
+                case "session" -> {
+                    if (!acknowledged) return;
+                    if (publisher == null) {
+                        publisher = new RtcPublisher(this, handler, config, lens, this);
+                        publisher.battery(battery);
+                        publisher.setThermal(thermal);
+                    }
+                    publisher.open(id, event.optString("quality"));
+                }
+                case "offer" -> { if (publisher != null) publisher.offer(id, event.optString("sdp")); }
+                case "ice" -> { if (publisher != null) publisher.ice(id, event.optJSONObject("candidate")); }
+                case "end" -> { if (publisher != null) publisher.end(id, false); }
+            }
+        } catch (Exception malformed) { VisionStore.log("Sunucu mesajı işlenemedi."); }
+    }
+
+    private void closePublisher() {
+        if (publisher == null) return;
+        RtcPublisher closing = publisher;
+        publisher = null;
+        closing.shutdown();
+    }
+
+    @Override public void send(JSONObject message) { if (socket != null) socket.send(message.toString()); }
+    @Override public void showError(String message) { error = message; VisionStore.log(message); statusChanged(); }
+
+    @Override public void statusChanged() {
+        int viewers = publisher == null ? 0 : publisher.viewers();
+        String state = !running ? "off" : viewers != 0 ? "watching" : acknowledged ? "ready" : tries == 0 ? "connecting" : "reconnecting";
+        current = VisionStore.json("status", state, "viewers", viewers, "battery", battery,
+                "thermal", thermal, "backoff", backoff, "metrics", publisher == null ? "" : publisher.mediaSummary(), "error", error);
+        sendBroadcast(new Intent(STATE).setPackage(getPackageName()));
+        if (!running) return;
+        String label = switch (state) {
+            case "watching" -> viewers + " izleyici";
+            case "ready" -> "Hazır · Kamera kapalı";
+            case "reconnecting" -> "Ubuntu’ya yeniden bağlanıyor";
+            default -> "Ubuntu’ya bağlanıyor";
+        };
+        getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(label));
+    }
+
+    @Override public void onDestroy() {
+        boolean wasRunning = running;
+        running = false;
+        handler.removeCallbacks(reconnect);
+        if (socket != null) { socket.close(1000, "stopped"); socket = null; }
+        closePublisher();
+        if (wasRunning) {
+            unregisterReceiver(batteryReceiver);
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
+            getSystemService(PowerManager.class).removeThermalStatusListener(thermalListener);
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        statusChanged();
+        super.onDestroy();
+    }
+}

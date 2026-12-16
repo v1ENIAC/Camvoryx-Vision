@@ -1,0 +1,9 @@
+<resources>
+    <style name="VisionTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#10B981</item>
+        <item name="android:windowBackground">#0D111A</item>
+        <item name="android:statusBarColor">#0D111A</item>
+        <item name="android:navigationBarColor">#0D111A</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

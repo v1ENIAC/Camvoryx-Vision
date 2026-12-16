@@ -1,0 +1,8 @@
+@font-face { font-family: Inter; src: url("inter.ttf") format("truetype"); font-weight: 400 800; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("jetbrains-mono.ttf") format("truetype"); font-weight: 400 600; font-display: swap; }
+body { padding: 0 !important; margin: 0; display: block !important; }
+body > main { max-width: none !important; height: 100dvh !important; max-height: none !important; border: 0 !important; border-radius: 0 !important; }
+#viewerSimBar, #lockscreenOverlay { display: none !important; }
+.glass-panel { background-color: rgb(255 255 255 / var(--panel-alpha, .85)) !important; }
+.dark .glass-panel { background-color: rgb(21 28 44 / var(--panel-alpha, .85)) !important; }
+button:disabled { cursor: default; opacity: .5; }

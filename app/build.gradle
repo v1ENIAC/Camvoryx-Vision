@@ -1,0 +1,35 @@
+plugins {
+    id 'com.android.application'
+}
+
+def gateway = providers.gradleProperty('camvoryxGateway').orElse('https://projecttienediagadv.net.tr/camvoryx-api').get()
+assert gateway ==~ /https:\/\/[A-Za-z0-9.:-]+(?:\/[A-Za-z0-9_\/-]+)?/
+
+android {
+    namespace 'net.camvoryx.vision'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'io.github.v1eniac.camvoryx.vision'
+        minSdk 30
+        targetSdk 35
+        versionCode providers.gradleProperty('camvoryxVersionCode').orElse('1').get().toInteger()
+        versionName providers.gradleProperty('camvoryxVersionName').orElse('0.1.0').get()
+        buildConfigField 'String', 'GATEWAY', '"' + gateway + '"'
+        ndk {
+            abiFilters.addAll(providers.gradleProperty('camvoryxPhoneApk').isPresent()
+                ? ['arm64-v8a', 'armeabi-v7a'] : ['arm64-v8a', 'armeabi-v7a', 'x86_64'])
+        }
+    }
+    buildFeatures {
+        buildConfig true
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'io.github.webrtc-sdk:android:150.7871.10'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
