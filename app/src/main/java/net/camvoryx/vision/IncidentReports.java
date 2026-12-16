@@ -145,8 +145,10 @@ final class IncidentReports {
                 String recent = store.username().equals(preferences.getString("checkpoint-owner", ""))
                         && timestamp >= checkpointAt && timestamp - checkpointAt < 86400000
                         ? preferences.getString("checkpoint-logs", "") : "";
+                String memory = exit.getPss() > 0 || exit.getRss() > 0
+                        ? ", son bellek PSS " + exit.getPss() + " KB / RSS " + exit.getRss() + " KB" : "";
                 if (reason == null || hasJavaTrace || save("exit-" + timestamp, "process-exit",
-                        Instant.ofEpochMilli(timestamp) + " " + reason + ", durum " + exit.getStatus(), recent)) {
+                        Instant.ofEpochMilli(timestamp) + " " + reason + ", durum " + exit.getStatus() + memory, recent)) {
                     preferences.edit().putLong("exit", timestamp).apply();
                 }
                 break;

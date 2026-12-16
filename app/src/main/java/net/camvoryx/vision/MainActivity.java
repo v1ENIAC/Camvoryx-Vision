@@ -41,7 +41,9 @@ public final class MainActivity extends Activity {
     private static final int WALLPAPER = 7;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private VisionStore store;
+    private FrameLayout content;
     private WebView web;
+    private boolean panelVisible;
     private boolean pageReady;
     private boolean checkedResume;
     private boolean authBusy;
@@ -50,6 +52,12 @@ public final class MainActivity extends Activity {
     private boolean downloaded;
     private long wallpaperStamp;
     private ValueCallback<Uri[]> pickerResult;
+    private final android.os.Handler panelHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable releaseHiddenPanel = () -> {
+        if (!panelVisible && pickerResult == null && store.prefs.getBoolean("armed", false)) {
+            releasePanel();
+        }
+    };
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { renderState(); }
     };
@@ -57,6 +65,21 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         store = new VisionStore(this);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(stateReceiver, new IntentFilter(VisionService.STATE), Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(stateReceiver, new IntentFilter(VisionService.STATE));
+        getWindow().setDecorFitsSystemWindows(false);
+        content = new FrameLayout(this);
+        content.setBackgroundColor(0xff0d111a);
+        content.setOnApplyWindowInsetsListener((view, insets) -> {
+            var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            var keyboard = insets.getInsets(WindowInsets.Type.ime());
+            view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
+            return insets;
+        });
+        setContentView(content);
+    }
+
+    private void openPanel() {
         web = new WebView(this);
         web.setBackgroundColor(0xff0d111a);
         web.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -67,10 +90,13 @@ public final class MainActivity extends Activity {
         web.getSettings().setBlockNetworkLoads(false);
         web.getSettings().setSupportMultipleWindows(false);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
-        web.addJavascriptInterface(new Bridge(), "Android");
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true);
+        web.addJavascriptInterface(new Bridge(web), "Android");
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                if (view != web) return true;
                 IncidentReports.record("renderer", detail.didCrash() ? "Arayüz işlemi çöktü." : "Android, arayüz işlemini kapattı.");
+                releasePanel();
                 finish();
                 return true;
             }
@@ -92,20 +118,18 @@ public final class MainActivity extends Activity {
                 return true;
             }
         });
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(stateReceiver, new IntentFilter(VisionService.STATE), Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(stateReceiver, new IntentFilter(VisionService.STATE));
-        getWindow().setDecorFitsSystemWindows(false);
-        FrameLayout content = new FrameLayout(this);
-        content.setBackgroundColor(0xff0d111a);
         content.addView(web, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        content.setOnApplyWindowInsetsListener((view, insets) -> {
-            var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            var keyboard = insets.getInsets(WindowInsets.Type.ime());
-            view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
-            return insets;
-        });
-        setContentView(content);
         web.loadUrl(ORIGIN + "/");
+    }
+
+    private void releasePanel() {
+        WebView previous = web;
+        if (previous == null) return;
+        pageReady = false;
+        web = null;
+        content.removeView(previous);
+        previous.removeJavascriptInterface("Android");
+        previous.destroy();
     }
 
     private WebResourceResponse webAsset(Uri uri) {
@@ -129,10 +153,14 @@ public final class MainActivity extends Activity {
     }
 
     private final class Bridge {
+        private final WebView owner;
+
+        Bridge(WebView owner) { this.owner = owner; }
+
         @JavascriptInterface public void command(String action, String input) {
             if (action == null || input == null || input.length() > 16000) return;
             runOnUiThread(() -> {
-                if (isDestroyed()) return;
+                if (isDestroyed() || web != owner) return;
                 try { handle(action, new JSONObject(input)); }
                 catch (Exception problem) { event("message", VisionStore.json("text", "İşlem tamamlanamadı.")); }
             });
@@ -195,6 +223,10 @@ public final class MainActivity extends Activity {
                 "deviceCount", store.prefs.getInt("deviceCount", 0)));
         permissionStatus();
         renderState();
+        if (update != null) {
+            event("update", downloaded ? VisionStore.json("state", "verified")
+                    : VisionStore.json("state", "found", "version", update.name()));
+        }
         if (!store.token().isEmpty()) {
             if (store.prefs.getBoolean("armed", false) && "off".equals(VisionService.current.optString("status")) && !checkedResume) {
                 checkedResume = true;
@@ -301,6 +333,24 @@ public final class MainActivity extends Activity {
                         "charging", battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0));
             }
         }
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        panelVisible = true;
+        panelHandler.removeCallbacks(releaseHiddenPanel);
+        if (web == null) openPanel();
+    }
+
+    @Override protected void onStop() {
+        panelVisible = false;
+        if (store.prefs.getBoolean("armed", false)) panelHandler.postDelayed(releaseHiddenPanel, 2000);
+        super.onStop();
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN) releaseHiddenPanel.run();
     }
 
     @Override protected void onResume() {
@@ -411,8 +461,8 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         unregisterReceiver(stateReceiver);
         worker.shutdown();
-        web.removeJavascriptInterface("Android");
-        web.destroy();
+        panelHandler.removeCallbacks(releaseHiddenPanel);
+        releasePanel();
         super.onDestroy();
     }
 }
