@@ -37,3 +37,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #0d1420; borde
 .quality-row input[type="number"] { width: 100%; padding: .35rem; }
 .quality-row input[type="checkbox"] { margin: 0; }
 .quality-row.unavailable { opacity: .5; }
+#watcher-panel { margin-top: 1.2rem; }
+#watchers { display: grid; gap: .8rem; margin-top: .7rem; }
+.watcher-checkbox { display: flex; align-items: center; justify-content: space-between; }

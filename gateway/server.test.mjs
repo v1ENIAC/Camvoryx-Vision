@@ -163,6 +163,34 @@ test('same-account battery, session teardown and the five-device quota', { timeo
         const resumed = (await (await resume).json()).control;
         assert.equal(resumed.publishing, true);
         assert.equal(resumed.config.batterySaver, true);
+        const watcherPath = dashboard + '/watcher-settings';
+        const setWatcher = (deviceId, settings, authorized = true) => fetch(watcherPath, {
+            method: 'POST', headers: { ...(authorized ? { Cookie: cookie } : {}), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId, settings })
+        });
+        const watcherPrefs = { reconnect: false, screen: true, visibleSeconds: 12, dimSeconds: 8 };
+        assert.equal((await setWatcher(viewerIdentity.deviceId, watcherPrefs, false)).status, 401);
+        assert.equal((await setWatcher(rivalIdentity.deviceId, watcherPrefs)).status, 404);
+        assert.equal((await setWatcher(viewerIdentity.deviceId, { ...watcherPrefs, dimSeconds: 4 })).status, 400);
+        assert.equal((await setWatcher(viewerIdentity.deviceId, watcherPrefs)).status, 200);
+        assert.equal((await status()).watchers[0].applied, false);
+        viewer.send({ type: 'watcher-settings' });
+        const queuedSettings = await viewer.read(message => message.type === 'watcher-settings');
+        assert.deepEqual(queuedSettings.settings, watcherPrefs);
+        viewer.send({ type: 'watcher-settings-applied', version: queuedSettings.version });
+        for (let i = 0; i < 30 && !(await status()).watchers[0].applied; i++) await delay(20);
+        assert.equal((await status()).watchers[0].applied, true);
+        const edit = { type: 'watcher-settings', edit: randomUUID(), settings: { ...watcherPrefs, dimSeconds: 15 } };
+        viewer.send(edit);
+        const changedOnDevice = await viewer.read(message => message.edit === edit.edit);
+        assert.equal(changedOnDevice.settings.dimSeconds, 15);
+        const changedInPanel = await (await setWatcher(viewerIdentity.deviceId, watcherPrefs)).json();
+        const pushed = await viewer.read(message => message.type === 'watcher-settings');
+        assert.equal(pushed.version, changedInPanel.version);
+        viewer.send(edit);
+        const replayed = await viewer.read(message => message.edit === edit.edit);
+        assert.equal(replayed.version, pushed.version);
+        assert.deepEqual(replayed.settings, watcherPrefs);
         await fetch(dashboard + '/logout', { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: '{}' });
         assert.equal((await fetch(dashboard + '/status', { headers: { Cookie: cookie } })).status, 401);
         rival.send({ type: 'watch', deviceId: visionIdentity.deviceId, quality: 'hd' });

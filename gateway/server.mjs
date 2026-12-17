@@ -22,11 +22,18 @@ db.exec(`
     token TEXT UNIQUE, PRIMARY KEY (account,id));
   CREATE TABLE IF NOT EXISTS diagnostic_sample (account TEXT NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (account,device));
+  CREATE TABLE IF NOT EXISTS watcher_settings (account TEXT NOT NULL, device TEXT NOT NULL, version INTEGER NOT NULL,
+    payload TEXT NOT NULL, edit TEXT, PRIMARY KEY (account, device),
+    FOREIGN KEY (account, device) REFERENCES device(account, id) ON DELETE CASCADE);
 `);
 
 const accounts = db.prepare('SELECT * FROM account WHERE username=?');
 const authorized = db.prepare('SELECT d.*, a.username FROM device d JOIN account a ON d.account=a.id WHERE d.token=?');
 const devices = db.prepare('SELECT id,name,role FROM device WHERE account=? ORDER BY name');
+const watcherSettings = db.prepare('SELECT version,payload,edit FROM watcher_settings WHERE account=? AND device=?');
+const setWatcherSettings = db.prepare(`INSERT INTO watcher_settings VALUES(?,?,1,?,?)
+    ON CONFLICT(account,device) DO UPDATE SET version=version+1,payload=excluded.payload,edit=COALESCE(excluded.edit,edit)
+    RETURNING version`);
 const put = db.prepare(`INSERT INTO device VALUES(?,?,?,?,?) ON CONFLICT(account,id) DO UPDATE
   SET name=excluded.name, role=excluded.role, token=excluded.token`);
 const remove = db.prepare('DELETE FROM device WHERE account=? AND id=? AND token=?');
@@ -171,6 +178,43 @@ function diagnosticsStatus(account) {
     });
 }
 
+const watcherDefaults = Object.freeze({ reconnect: true, screen: false, visibleSeconds: 120, dimSeconds: 60 });
+
+function normalizeWatcherSettings(input) {
+    if (typeof input?.reconnect !== 'boolean' || typeof input.screen !== 'boolean') return null;
+    const valid = seconds => Number.isInteger(seconds) && seconds >= 5 && seconds <= 3600;
+    if (!valid(input.visibleSeconds) || !valid(input.dimSeconds)) return null;
+    return { reconnect: input.reconnect, screen: input.screen, visibleSeconds: input.visibleSeconds, dimSeconds: input.dimSeconds };
+}
+
+function watcherState(account, id) {
+    const row = watcherSettings.get(account, id);
+    return row ? { version: row.version, settings: JSON.parse(row.payload) } : { version: 0, settings: watcherDefaults };
+}
+
+function watcherStatus(account) {
+    return devices.all(account).filter(device => device.role === 'watcher').map(device => {
+        const socket = byDevice.get(deviceKey(account, device.id));
+        const state = watcherState(account, device.id);
+        return { id: device.id, name: device.name, online: socket?.readyState === WebSocket.OPEN,
+            supported: socket?.watcherSettingsSupported === true, applied: socket?.watcherSettingsVersion === state.version, ...state };
+    });
+}
+
+async function diagnosticsWatcherSettings(req, res, account) {
+    const input = await requestBody(req);
+    const id = input?.deviceId;
+    if (typeof id !== 'string' || !uuid.test(id) || !devices.all(account).some(device => device.id === id && device.role === 'watcher')) {
+        return response(res, 404, { error: 'Watcher cihazı bulunamadı.' });
+    }
+    const settings = normalizeWatcherSettings(input.settings);
+    if (!settings) return response(res, 400, { error: 'Süreleri 5–3600 saniye aralığında gir.' });
+    const { version } = setWatcherSettings.get(account, id, JSON.stringify(settings), null);
+    const socket = byDevice.get(deviceKey(account, id));
+    if (socket?.watcherSettingsSupported) send(socket, { type: 'watcher-settings', version, settings });
+    return response(res, 200, { version, settings });
+}
+
 async function diagnosticsLog(req, res, account) {
     const input = await requestBody(req);
     const id = input?.deviceId;
@@ -283,6 +327,21 @@ function end(id, reason = 'closed') {
 
 function handleMessage(socket, msg) {
     const { account, role } = socket.device;
+    if (role === 'watcher' && msg.type === 'watcher-settings') {
+        socket.watcherSettingsSupported = true;
+        if (msg.settings === undefined) return send(socket, { type: 'watcher-settings', ...watcherState(account, socket.device.id) });
+        const settings = normalizeWatcherSettings(msg.settings);
+        if (!settings || typeof msg.edit !== 'string' || !uuid.test(msg.edit)) return;
+        if (watcherSettings.get(account, socket.device.id)?.edit === msg.edit) {
+            return send(socket, { type: 'watcher-settings', ...watcherState(account, socket.device.id), edit: msg.edit });
+        }
+        const { version } = setWatcherSettings.get(account, socket.device.id, JSON.stringify(settings), msg.edit);
+        return send(socket, { type: 'watcher-settings', version, settings, edit: msg.edit });
+    }
+    if (role === 'watcher' && msg.type === 'watcher-settings-applied' && socket.watcherSettingsSupported) {
+        if (msg.version === watcherState(account, socket.device.id).version) socket.watcherSettingsVersion = msg.version;
+        return;
+    }
     if (role === 'vision' && msg.type === 'ready') {
         socket.visionOnline = true;
         socket.supportsControl = msg.control === true;
@@ -392,7 +451,12 @@ const server = createServer(async (req, res) => {
                 diagnosticsCookie(res, '', 0);
                 return response(res, 200, { ok: true });
             }
-            if (pathname === diagnosticsPath + '/status' && req.method === 'GET') return response(res, 200, { devices: diagnosticsStatus(session.account) });
+            if (pathname === diagnosticsPath + '/status' && req.method === 'GET') {
+                return response(res, 200, { devices: diagnosticsStatus(session.account), watchers: watcherStatus(session.account) });
+            }
+            if (pathname === diagnosticsPath + '/watcher-settings' && req.method === 'POST') {
+                return await diagnosticsWatcherSettings(req, res, session.account);
+            }
             if (pathname === diagnosticsPath + '/log' && req.method === 'POST') return await diagnosticsLog(req, res, session.account);
             if (pathname === diagnosticsPath + '/control' && req.method === 'POST') return await diagnosticsControl(req, res, session.account);
         }

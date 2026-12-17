@@ -14,6 +14,7 @@ let currentLogUrl;
 let sessionGeneration = 0;
 let logRequest = 0;
 const cards = new Map();
+const watcherCards = new Map();
 const resolutions = [144, 240, 360, 480, 720, 1080, 1440, 2160];
 const fpsLimits = [15, 15, 24, 30, 30, 30, 15, 5];
 
@@ -197,7 +198,10 @@ function setSession(active) {
         sessionGeneration++;
         logRequest++;
         cards.clear();
+        watcherCards.clear();
         get('devices').replaceChildren();
+        get('watchers').replaceChildren();
+        get('watcher-panel').hidden = true;
         get('log-panel').hidden = true;
         get('log').textContent = '';
         if (currentLogUrl) URL.revokeObjectURL(currentLogUrl);
@@ -271,6 +275,86 @@ function render(devices) {
     }
 }
 
+function createWatcherCard(id) {
+    const card = node('article');
+    const name = node('h3');
+    const status = node('p');
+    const form = node('form');
+    form.className = 'publisher-form';
+    function field(key, name, type) {
+        const label = node('label', name);
+        const input = node('input');
+        input.name = key;
+        input.type = type;
+        if (type === 'number') {
+            input.min = 5;
+            input.max = 3600;
+            input.required = true;
+        }
+        label.append(input);
+        if (type === 'checkbox') label.className = 'watcher-checkbox';
+        return label;
+    }
+    const timings = node('div');
+    timings.className = 'publisher-options';
+    timings.append(field('visibleSeconds', 'Görünür süre (sn)', 'number'), field('dimSeconds', 'Karartma süresi (sn)', 'number'));
+    const save = node('button', 'Watcher ayarlarını kaydet');
+    const message = node('p');
+    message.setAttribute('role', 'status');
+    form.append(field('reconnect', 'Ağ dönünce yayına otomatik bağlan', 'checkbox'),
+        field('screen', 'Zamanlı ekran karartma', 'checkbox'), timings, save, message);
+    card.append(name, status, form);
+    let dirty = false;
+    let busy = false;
+    form.addEventListener('input', () => { dirty = true; });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (busy) return;
+        const inputs = form.elements;
+        const settings = { reconnect: inputs.reconnect.checked, screen: inputs.screen.checked,
+            visibleSeconds: Number(inputs.visibleSeconds.value), dimSeconds: Number(inputs.dimSeconds.value) };
+        save.disabled = busy = true;
+        try {
+            await request('/watcher-settings', { deviceId: id, settings });
+            message.textContent = 'Ayarlar Ubuntu’ya kaydedildi.';
+            dirty = false;
+        } catch (error) {
+            message.textContent = error.message;
+        } finally {
+            save.disabled = busy = false;
+            refresh();
+        }
+    });
+    return { card, sync(device) {
+        name.textContent = device.name;
+        status.textContent = !device.online ? 'Çevrimdışı · Ayarlar bağlanınca gönderilir.'
+            : !device.supported ? 'Ayar eşitleme için Watcher güncellemesi gerekli.'
+            : device.applied ? 'Ayarlar telefonda uygulandı.' : 'Ayarlar telefona gönderiliyor.';
+        if (dirty || busy) return;
+        for (const [key, value] of Object.entries(device.settings)) {
+            const input = form.elements.namedItem(key);
+            if (!input) continue;
+            if (input.type === 'checkbox') input.checked = value;
+            else input.value = value;
+        }
+    } };
+}
+
+function renderWatchers(devices) {
+    const list = get('watchers');
+    get('watcher-panel').hidden = !devices.length;
+    const ids = new Set(devices.map(device => device.id));
+    for (const [id, card] of watcherCards) if (!ids.has(id)) { card.card.remove(); watcherCards.delete(id); }
+    for (const device of devices) {
+        if (!watcherCards.has(device.id)) {
+            const card = createWatcherCard(device.id);
+            watcherCards.set(device.id, card);
+            list.append(card.card);
+        }
+        watcherCards.get(device.id).sync(device);
+    }
+}
+
 async function refresh() {
     if (refreshing || document.hidden) return;
     refreshing = true;
@@ -281,6 +365,7 @@ async function refresh() {
         setSession(true);
         notice.textContent = '';
         render(data.devices);
+        renderWatchers(data.watchers || []);
     } catch (error) {
         if (ticket !== sessionGeneration) return;
         if (error.status === 401) { setSession(false); notice.textContent = ''; }
