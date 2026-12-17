@@ -254,11 +254,16 @@ public final class MainActivity extends Activity {
                     : VisionStore.json("state", "found", "version", update.name()));
         }
         if (!store.token().isEmpty()) {
-            if (store.prefs.getBoolean("armed", false) && "off".equals(VisionService.current.optString("status")) && !checkedResume) {
-                checkedResume = true;
-                startPublisher(config, true);
-            }
+            restorePublisher(config);
             scheduleVersionCheck();
+        }
+    }
+
+    private void restorePublisher(JSONObject config) {
+        if (!checkedResume && store.prefs.getBoolean("armed", false)
+                && "off".equals(VisionService.current.optString("status")) && !store.token().isEmpty()) {
+            checkedResume = true;
+            startPublisher(config, true);
         }
     }
 
@@ -307,9 +312,9 @@ public final class MainActivity extends Activity {
         prefs.commit();
         try {
             event("state", VisionStore.json("status", "connecting", "viewers", 0));
-            startForegroundService(new Intent(this, VisionService.class));
+            startForegroundService(new Intent(this, VisionService.class).putExtra("restoring", restoring));
         } catch (Exception failure) {
-            store.prefs.edit().putBoolean("armed", false).apply();
+            if (!restoring) store.prefs.edit().putBoolean("armed", false).apply();
             event("state", VisionStore.json("status", "off", "viewers", 0, "error", "Yayın servisi başlatılamadı."));
         }
     }
@@ -384,9 +389,14 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        checkedResume = false;
         if (web != null) { web.onResume(); web.resumeTimers(); }
         if (pageReady) {
-            try { event("publishConfig", new JSONObject(store.prefs.getString("config", "{}"))); }
+            try {
+                JSONObject config = new JSONObject(store.prefs.getString("config", "{}"));
+                event("publishConfig", config);
+                restorePublisher(config);
+            }
             catch (org.json.JSONException ignored) { }
             permissionStatus();
             renderState();
