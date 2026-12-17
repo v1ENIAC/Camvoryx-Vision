@@ -25,6 +25,18 @@ function settings() {
 
 function saveSettings() { if (state.isAuthenticated) native('save', settings()); }
 
+const automationForm = byId('visionAutomation');
+let automationDraft = false;
+automationForm.addEventListener('input', () => { automationDraft = true; });
+automationForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const input = automationForm.elements;
+    automationDraft = false;
+    native('automation', { reconnect: input.reconnect.checked, screen: input.screen.checked,
+        visibleSeconds: Number(input.visibleSeconds.value), dimSeconds: Number(input.dimSeconds.value) });
+});
+byId('wifiSettings').addEventListener('click', () => native('wifiSettings'));
+
 byId('batterySaver').addEventListener('change', event => {
     if (state.isAuthenticated) native('batterySaver', { enabled: event.target.checked });
 });
@@ -220,6 +232,17 @@ window.camvoryxEvent = (type, data) => {
         case 'deviceCount': byId('accountDeviceCount').textContent = `${data.count}/5 Cihaz`; break;
         case 'settings': switchTab('settings'); break;
         case 'publishConfig': restoreSettings(data); break;
+        case 'automation': {
+            if (!automationDraft || !state.isAuthenticated) {
+                const input = automationForm.elements;
+                input.reconnect.checked = data.reconnect;
+                input.screen.checked = data.screen;
+                input.visibleSeconds.value = data.visibleSeconds;
+                input.dimSeconds.value = data.dimSeconds;
+                automationDraft = false;
+            }
+            break;
+        }
         case 'message': showToast(data.text); break;
         case 'update': paintUpdate(data); break;
         case 'wallpaper':

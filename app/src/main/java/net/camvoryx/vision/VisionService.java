@@ -40,6 +40,7 @@ public final class VisionService extends Service implements RtcPublisher.Signals
     static final String RESUME = "net.camvoryx.vision.RESUME";
     static final String SETTINGS = "net.camvoryx.vision.SETTINGS";
     static final String BATTERY_SAVER = "net.camvoryx.vision.BATTERY_SAVER";
+    static final String AUTOMATION = "net.camvoryx.vision.AUTOMATION";
     static final String STATE = "net.camvoryx.vision.STATE";
     static JSONObject current = VisionStore.json("status", "off", "viewers", 0);
     private static final String CHANNEL = "vision.ready";
@@ -108,7 +109,9 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                 if (!running) return;
                 Network previous = defaultNetwork;
                 defaultNetwork = value;
-                if (previous != null && !previous.equals(value) && socket != null) {
+                if (!store.automation().optBoolean("reconnect")) return;
+                boolean moved = previous != null ? !previous.equals(value) : tries > 0 && !acknowledged;
+                if (moved && socket != null) {
                     lost(socket, false, "varsayılan ağ değişti");
                 }
                 connect();
@@ -157,6 +160,8 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                 }
             } else if (intent != null && BATTERY_SAVER.equals(intent.getAction())) {
                 applyControl("", VisionStore.json("batterySaver", intent.getBooleanExtra("enabled", false)));
+            } else if (intent != null && AUTOMATION.equals(intent.getAction())) {
+                syncAutomation();
             }
             return START_STICKY;
         }
@@ -302,10 +307,12 @@ public final class VisionService extends Service implements RtcPublisher.Signals
                     backoff = 0;
                     send(battery);
                     publishControlState("", "");
+                    syncAutomation();
                     VisionStore.log("Ubuntu hazır bağlantısı doğrulandı.");
                     statusChanged();
                 }
                 case "diagnostics-memory" -> { if (acknowledged) measureMemory(); }
+                case "vision-settings" -> { if (acknowledged) receiveAutomation(event); }
                 case "diagnostics-control" -> { if (acknowledged && !id.isEmpty()) applyControl(id, event); }
                 case "diagnostics-log" -> {
                     if (!acknowledged || id.isEmpty()) return;
@@ -347,6 +354,26 @@ public final class VisionService extends Service implements RtcPublisher.Signals
         store.prefs.edit().putBoolean("publishPaused", paused).apply();
         if (paused && publisher != null) publisher.stopSessions();
         statusChanged();
+    }
+
+    private void syncAutomation() {
+        if (!acknowledged) return;
+        String edit = store.pendingAutomation();
+        send(edit.isEmpty() ? VisionStore.json("type", "vision-settings")
+                : VisionStore.json("type", "vision-settings", "edit", edit, "settings", store.automation()));
+    }
+
+    private void receiveAutomation(JSONObject event) {
+        JSONObject input = event.optJSONObject("settings");
+        long version = event.optLong("version", -1);
+        String pending = store.pendingAutomation();
+        if (input == null || version < 0 || !pending.isEmpty() && !pending.equals(event.optString("edit"))) return;
+        JSONObject previous = store.automation();
+        store.saveAutomation(input, "");
+        if (!store.automation().toString().equals(previous.toString())) {
+            sendBroadcast(new Intent(STATE).setPackage(getPackageName()).putExtra("automationChanged", true));
+        }
+        send(VisionStore.json("type", "vision-settings-applied", "version", version));
     }
 
     private void publishControlState(String id, String error) {

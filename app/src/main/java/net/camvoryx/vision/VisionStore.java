@@ -41,7 +41,27 @@ final class VisionStore {
 
     String name() { return prefs.getString("name", "Vision " + android.os.Build.MODEL); }
     String username() { return prefs.getString("username", ""); }
-    void signOut() { prefs.edit().remove("session").remove("username").putBoolean("armed", false).commit(); }
+    void signOut() {
+        prefs.edit().remove("session").remove("username").remove("automation").remove("automationEdit")
+                .putBoolean("armed", false).commit();
+    }
+
+    static JSONObject automation(JSONObject input) {
+        return json("reconnect", input.optBoolean("reconnect", true), "screen", input.optBoolean("screen", false),
+                "visibleSeconds", Math.max(5, Math.min(3600, input.optInt("visibleSeconds", 120))),
+                "dimSeconds", Math.max(5, Math.min(3600, input.optInt("dimSeconds", 60))));
+    }
+
+    JSONObject automation() {
+        try { return automation(new JSONObject(prefs.getString("automation", "{}"))); }
+        catch (JSONException malformed) { return automation(json()); }
+    }
+
+    String pendingAutomation() { return prefs.getString("automationEdit", ""); }
+
+    void saveAutomation(JSONObject input, String edit) {
+        prefs.edit().putString("automation", automation(input).toString()).putString("automationEdit", edit).apply();
+    }
 
     private SecretKey key() throws Exception {
         KeyStore keys = KeyStore.getInstance("AndroidKeyStore");

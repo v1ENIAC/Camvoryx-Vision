@@ -191,6 +191,24 @@ test('same-account battery, session teardown and the five-device quota', { timeo
         const replayed = await viewer.read(message => message.edit === edit.edit);
         assert.equal(replayed.version, pushed.version);
         assert.deepEqual(replayed.settings, watcherPrefs);
+        const visionPath = dashboard + '/vision-settings';
+        const setVision = (deviceId, settings) => fetch(visionPath, {
+            method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId, settings })
+        });
+        const visionPrefs = { reconnect: true, screen: true, visibleSeconds: 15, dimSeconds: 20 };
+        assert.equal((await setVision(viewerIdentity.deviceId, visionPrefs)).status, 404);
+        assert.equal((await setWatcher(visionIdentity.deviceId, watcherPrefs)).status, 404);
+        assert.equal((await setVision(visionIdentity.deviceId, visionPrefs)).status, 200);
+        assert.equal((await status()).devices[0].automation.applied, false);
+        vision.send({ type: 'vision-settings' });
+        const visionAutomation = await vision.read(message => message.type === 'vision-settings');
+        assert.deepEqual(visionAutomation.settings, visionPrefs);
+        vision.send({ type: 'vision-settings-applied', version: visionAutomation.version });
+        for (let i = 0; i < 30 && !(await status()).devices[0].automation.applied; i++) await delay(20);
+        assert.equal((await status()).devices[0].automation.applied, true);
+        assert.equal((await status()).devices[0].control.config.batterySaver, true);
+        assert.deepEqual((await status()).watchers[0].settings, watcherPrefs);
         await fetch(dashboard + '/logout', { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: '{}' });
         assert.equal((await fetch(dashboard + '/status', { headers: { Cookie: cookie } })).status, 401);
         rival.send({ type: 'watch', deviceId: visionIdentity.deviceId, quality: 'hd' });

@@ -14,6 +14,7 @@ mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(dbPath);
 const reportOwner = process.env.CAMVORYX_REPORT_ACCOUNT?.trim().toLowerCase();
 const queueReport = reportQueue(db, reportOwner, reportMailer(db));
+const settingsTables = { watcher: 'watcher_settings', vision: 'vision_automation' };
 db.exec(`
   PRAGMA journal_mode=WAL;
   PRAGMA foreign_keys=ON;
@@ -22,18 +23,20 @@ db.exec(`
     token TEXT UNIQUE, PRIMARY KEY (account,id));
   CREATE TABLE IF NOT EXISTS diagnostic_sample (account TEXT NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (account,device));
-  CREATE TABLE IF NOT EXISTS watcher_settings (account TEXT NOT NULL, device TEXT NOT NULL, version INTEGER NOT NULL,
+  ${Object.values(settingsTables).map(table => `CREATE TABLE IF NOT EXISTS ${table} (account TEXT NOT NULL, device TEXT NOT NULL, version INTEGER NOT NULL,
     payload TEXT NOT NULL, edit TEXT, PRIMARY KEY (account, device),
-    FOREIGN KEY (account, device) REFERENCES device(account, id) ON DELETE CASCADE);
+    FOREIGN KEY (account, device) REFERENCES device(account, id) ON DELETE CASCADE);`).join('\n')}
 `);
 
 const accounts = db.prepare('SELECT * FROM account WHERE username=?');
 const authorized = db.prepare('SELECT d.*, a.username FROM device d JOIN account a ON d.account=a.id WHERE d.token=?');
 const devices = db.prepare('SELECT id,name,role FROM device WHERE account=? ORDER BY name');
-const watcherSettings = db.prepare('SELECT version,payload,edit FROM watcher_settings WHERE account=? AND device=?');
-const setWatcherSettings = db.prepare(`INSERT INTO watcher_settings VALUES(?,?,1,?,?)
+const automation = Object.fromEntries(Object.entries(settingsTables).map(([role, table]) => [role, {
+    read: db.prepare(`SELECT version,payload,edit FROM ${table} WHERE account=? AND device=?`),
+    set: db.prepare(`INSERT INTO ${table} VALUES(?,?,1,?,?)
     ON CONFLICT(account,device) DO UPDATE SET version=version+1,payload=excluded.payload,edit=COALESCE(excluded.edit,edit)
-    RETURNING version`);
+    RETURNING version`)
+}]));
 const put = db.prepare(`INSERT INTO device VALUES(?,?,?,?,?) ON CONFLICT(account,id) DO UPDATE
   SET name=excluded.name, role=excluded.role, token=excluded.token`);
 const remove = db.prepare('DELETE FROM device WHERE account=? AND id=? AND token=?');
@@ -174,44 +177,49 @@ function diagnosticsStatus(account) {
         return { id: device.id, name: device.name, online: socket?.visionOnline === true,
             supported: socket?.supportsDiagnostics === true,
             control: socket?.controlState ?? null,
+            automation: automationStatus('vision', account, device.id, socket),
             memory: socket?.memorySample || JSON.parse(storedSample.get(account, device.id)?.payload || 'null') };
     });
 }
 
-const watcherDefaults = Object.freeze({ reconnect: true, screen: false, visibleSeconds: 120, dimSeconds: 60 });
+const automationDefaults = Object.freeze({ reconnect: true, screen: false, visibleSeconds: 120, dimSeconds: 60 });
 
-function normalizeWatcherSettings(input) {
+function normalizeAutomation(input) {
     if (typeof input?.reconnect !== 'boolean' || typeof input.screen !== 'boolean') return null;
     const valid = seconds => Number.isInteger(seconds) && seconds >= 5 && seconds <= 3600;
     if (!valid(input.visibleSeconds) || !valid(input.dimSeconds)) return null;
     return { reconnect: input.reconnect, screen: input.screen, visibleSeconds: input.visibleSeconds, dimSeconds: input.dimSeconds };
 }
 
-function watcherState(account, id) {
-    const row = watcherSettings.get(account, id);
-    return row ? { version: row.version, settings: JSON.parse(row.payload) } : { version: 0, settings: watcherDefaults };
+function automationState(role, account, id) {
+    const row = automation[role].read.get(account, id);
+    return row ? { version: row.version, settings: JSON.parse(row.payload) } : { version: 0, settings: automationDefaults };
+}
+
+function automationStatus(role, account, id, socket) {
+    const state = automationState(role, account, id);
+    return { supported: socket?.automationSupported === true, applied: socket?.automationVersion === state.version, ...state };
 }
 
 function watcherStatus(account) {
     return devices.all(account).filter(device => device.role === 'watcher').map(device => {
         const socket = byDevice.get(deviceKey(account, device.id));
-        const state = watcherState(account, device.id);
         return { id: device.id, name: device.name, online: socket?.readyState === WebSocket.OPEN,
-            supported: socket?.watcherSettingsSupported === true, applied: socket?.watcherSettingsVersion === state.version, ...state };
+            ...automationStatus('watcher', account, device.id, socket) };
     });
 }
 
-async function diagnosticsWatcherSettings(req, res, account) {
+async function diagnosticsAutomation(req, res, account, role) {
     const input = await requestBody(req);
     const id = input?.deviceId;
-    if (typeof id !== 'string' || !uuid.test(id) || !devices.all(account).some(device => device.id === id && device.role === 'watcher')) {
-        return response(res, 404, { error: 'Watcher cihazı bulunamadı.' });
+    if (typeof id !== 'string' || !uuid.test(id) || !devices.all(account).some(device => device.id === id && device.role === role)) {
+        return response(res, 404, { error: 'Cihaz bulunamadı.' });
     }
-    const settings = normalizeWatcherSettings(input.settings);
+    const settings = normalizeAutomation(input.settings);
     if (!settings) return response(res, 400, { error: 'Süreleri 5–3600 saniye aralığında gir.' });
-    const { version } = setWatcherSettings.get(account, id, JSON.stringify(settings), null);
+    const { version } = automation[role].set.get(account, id, JSON.stringify(settings), null);
     const socket = byDevice.get(deviceKey(account, id));
-    if (socket?.watcherSettingsSupported) send(socket, { type: 'watcher-settings', version, settings });
+    if (socket?.automationSupported) send(socket, { type: role + '-settings', version, settings });
     return response(res, 200, { version, settings });
 }
 
@@ -327,19 +335,20 @@ function end(id, reason = 'closed') {
 
 function handleMessage(socket, msg) {
     const { account, role } = socket.device;
-    if (role === 'watcher' && msg.type === 'watcher-settings') {
-        socket.watcherSettingsSupported = true;
-        if (msg.settings === undefined) return send(socket, { type: 'watcher-settings', ...watcherState(account, socket.device.id) });
-        const settings = normalizeWatcherSettings(msg.settings);
+    const settingsType = role + '-settings';
+    if (msg.type === settingsType && (role === 'watcher' || socket.visionOnline)) {
+        socket.automationSupported = true;
+        if (msg.settings === undefined) return send(socket, { type: settingsType, ...automationState(role, account, socket.device.id) });
+        const settings = normalizeAutomation(msg.settings);
         if (!settings || typeof msg.edit !== 'string' || !uuid.test(msg.edit)) return;
-        if (watcherSettings.get(account, socket.device.id)?.edit === msg.edit) {
-            return send(socket, { type: 'watcher-settings', ...watcherState(account, socket.device.id), edit: msg.edit });
+        if (automation[role].read.get(account, socket.device.id)?.edit === msg.edit) {
+            return send(socket, { type: settingsType, ...automationState(role, account, socket.device.id), edit: msg.edit });
         }
-        const { version } = setWatcherSettings.get(account, socket.device.id, JSON.stringify(settings), msg.edit);
-        return send(socket, { type: 'watcher-settings', version, settings, edit: msg.edit });
+        const { version } = automation[role].set.get(account, socket.device.id, JSON.stringify(settings), msg.edit);
+        return send(socket, { type: settingsType, version, settings, edit: msg.edit });
     }
-    if (role === 'watcher' && msg.type === 'watcher-settings-applied' && socket.watcherSettingsSupported) {
-        if (msg.version === watcherState(account, socket.device.id).version) socket.watcherSettingsVersion = msg.version;
+    if (msg.type === settingsType + '-applied' && socket.automationSupported) {
+        if (msg.version === automationState(role, account, socket.device.id).version) socket.automationVersion = msg.version;
         return;
     }
     if (role === 'vision' && msg.type === 'ready') {
@@ -455,7 +464,10 @@ const server = createServer(async (req, res) => {
                 return response(res, 200, { devices: diagnosticsStatus(session.account), watchers: watcherStatus(session.account) });
             }
             if (pathname === diagnosticsPath + '/watcher-settings' && req.method === 'POST') {
-                return await diagnosticsWatcherSettings(req, res, session.account);
+                return await diagnosticsAutomation(req, res, session.account, 'watcher');
+            }
+            if (pathname === diagnosticsPath + '/vision-settings' && req.method === 'POST') {
+                return await diagnosticsAutomation(req, res, session.account, 'vision');
             }
             if (pathname === diagnosticsPath + '/log' && req.method === 'POST') return await diagnosticsLog(req, res, session.account);
             if (pathname === diagnosticsPath + '/control' && req.method === 'POST') return await diagnosticsControl(req, res, session.account);

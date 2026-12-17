@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.ImageDecoder;
 import android.net.Uri;
 import android.os.BatteryManager;
@@ -15,8 +16,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -33,6 +36,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -53,6 +57,9 @@ public final class MainActivity extends Activity {
     private long wallpaperStamp;
     private ValueCallback<Uri[]> pickerResult;
     private final android.os.Handler panelHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private View dimLayer;
+    private boolean displayCycle;
+    private final Runnable changeDisplay = () -> setDimmed(dimLayer.getVisibility() != View.VISIBLE);
     private final Runnable releaseHiddenPanel = () -> {
         if (!panelVisible && pickerResult == null && store.prefs.getBoolean("armed", false)) {
             releasePanel();
@@ -67,6 +74,7 @@ public final class MainActivity extends Activity {
             }
             String error = intent.getStringExtra("configError");
             if (error != null) event("message", VisionStore.json("text", error));
+            if (intent.getBooleanExtra("automationChanged", false)) showAutomation();
         }
     };
 
@@ -78,6 +86,12 @@ public final class MainActivity extends Activity {
         getWindow().setDecorFitsSystemWindows(false);
         content = new FrameLayout(this);
         content.setBackgroundColor(0xff0d111a);
+        dimLayer = new View(this);
+        dimLayer.setBackgroundColor(Color.BLACK);
+        dimLayer.setVisibility(View.GONE);
+        dimLayer.setContentDescription("Vision ekranını aydınlat");
+        dimLayer.setOnClickListener(view -> setDimmed(false));
+        content.addView(dimLayer, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         content.setOnApplyWindowInsetsListener((view, insets) -> {
             var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             var keyboard = insets.getInsets(WindowInsets.Type.ime());
@@ -126,7 +140,7 @@ public final class MainActivity extends Activity {
                 return true;
             }
         });
-        content.addView(web, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        content.addView(web, 0, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         web.loadUrl(ORIGIN + "/");
     }
 
@@ -135,6 +149,7 @@ public final class MainActivity extends Activity {
         if (previous == null) return;
         pageReady = false;
         web = null;
+        updateDisplayCycle();
         content.removeView(previous);
         previous.removeJavascriptInterface("Android");
         previous.destroy();
@@ -194,6 +209,7 @@ public final class MainActivity extends Activity {
                     try { Gateway.post("/logout", VisionStore.json(), token); } catch (Exception ignored) { }
                 });
                 event("account", VisionStore.json("username", ""));
+                showAutomation();
             }
             case "save" -> {
                 String name = input.optString("name").trim();
@@ -206,6 +222,17 @@ public final class MainActivity extends Activity {
             }
             case "start" -> startPublisher(input, false);
             case "resume" -> startService(new Intent(this, VisionService.class).setAction(VisionService.RESUME));
+            case "automation" -> {
+                store.saveAutomation(input, UUID.randomUUID().toString());
+                showAutomation();
+                if (!"off".equals(VisionService.current.optString("status"))) {
+                    startService(new Intent(this, VisionService.class).setAction(VisionService.AUTOMATION));
+                }
+            }
+            case "wifiSettings" -> {
+                try { startActivity(new Intent(Settings.Panel.ACTION_WIFI)); }
+                catch (android.content.ActivityNotFoundException unavailable) { startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); }
+            }
             case "batterySaver" -> {
                 boolean enabled = input.optBoolean("enabled");
                 if ("off".equals(VisionService.current.optString("status"))) {
@@ -236,6 +263,44 @@ public final class MainActivity extends Activity {
         if (pageReady && !isDestroyed()) web.evaluateJavascript("window.camvoryxEvent(" + JSONObject.quote(type) + "," + data + ")", null);
     }
 
+    private void showAutomation() {
+        event("automation", store.automation());
+        updateDisplayCycle();
+    }
+
+    private void updateDisplayCycle() {
+        displayCycle = panelVisible && pageReady && hasWindowFocus()
+                && !store.username().isEmpty() && store.automation().optBoolean("screen");
+        if (displayCycle) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setDimmed(false);
+    }
+
+    private void setDimmed(boolean requested) {
+        panelHandler.removeCallbacks(changeDisplay);
+        boolean dimmed = displayCycle && requested;
+        if (dimmed != (dimLayer.getVisibility() == View.VISIBLE)) {
+            dimLayer.setVisibility(dimmed ? View.VISIBLE : View.GONE);
+            if (web != null) web.setImportantForAccessibility(dimmed
+                    ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            var attributes = getWindow().getAttributes();
+            attributes.screenBrightness = dimmed ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            getWindow().setAttributes(attributes);
+        }
+        if (displayCycle) panelHandler.postDelayed(changeDisplay,
+                store.automation().optInt(dimmed ? "dimSeconds" : "visibleSeconds") * 1000L);
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (dimLayer != null) updateDisplayCycle();
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (displayCycle && dimLayer.getVisibility() != View.VISIBLE && event.getActionMasked() == MotionEvent.ACTION_DOWN) setDimmed(false);
+        return super.dispatchTouchEvent(event);
+    }
+
     private void initializeUi() {
         JSONObject config;
         try { config = new JSONObject(store.prefs.getString("config", "{}")); }
@@ -248,6 +313,7 @@ public final class MainActivity extends Activity {
         event("account", VisionStore.json("username", store.token().isEmpty() ? "" : store.username(), "name", store.name(),
                 "deviceCount", store.prefs.getInt("deviceCount", 0)));
         permissionStatus();
+        showAutomation();
         renderState();
         if (update != null) {
             event("update", downloaded ? VisionStore.json("state", "verified")
@@ -378,6 +444,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         panelVisible = false;
+        updateDisplayCycle();
         if (store.prefs.getBoolean("armed", false)) panelHandler.postDelayed(releaseHiddenPanel, 2000);
         super.onStop();
     }
@@ -399,6 +466,7 @@ public final class MainActivity extends Activity {
             }
             catch (org.json.JSONException ignored) { }
             permissionStatus();
+            showAutomation();
             renderState();
         }
     }

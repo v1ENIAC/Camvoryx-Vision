@@ -234,8 +234,9 @@ function createCard(device) {
     meter.setAttribute('aria-label', 'Telefon RAM kullanımı');
     const timestamp = node('p');
     const controls = createControls(device.id);
-    card.append(heading, status, stats, meter, timestamp, controls.section);
-    return { card, title, status, values, meter, timestamp, controls };
+    const automation = createAutomationCard(device.id, 'vision');
+    card.append(heading, status, stats, meter, timestamp, controls.section, automation.card);
+    return { card, title, status, values, meter, timestamp, controls, automation };
 }
 
 function render(devices) {
@@ -272,11 +273,15 @@ function render(devices) {
         card.meter.value = used;
         card.timestamp.textContent = sample ? (fresh ? 'Ölçüm ' : 'Son kayıt ') + date.format(sample.at) : '';
         card.controls.sync(device.control, device.online);
+        card.automation.sync({ ...device.automation, online: device.online });
     }
 }
 
-function createWatcherCard(id) {
-    const card = node('article');
+function createAutomationCard(id, role) {
+    const vision = role === 'vision';
+    const product = vision ? 'Vision' : 'Watcher';
+    const card = node(vision ? 'section' : 'article');
+    if (vision) card.className = 'publisher-settings';
     const name = node('h3');
     const status = node('p');
     const form = node('form');
@@ -298,10 +303,10 @@ function createWatcherCard(id) {
     const timings = node('div');
     timings.className = 'publisher-options';
     timings.append(field('visibleSeconds', 'Görünür süre (sn)', 'number'), field('dimSeconds', 'Karartma süresi (sn)', 'number'));
-    const save = node('button', 'Watcher ayarlarını kaydet');
+    const save = node('button', product + ' ayarlarını kaydet');
     const message = node('p');
     message.setAttribute('role', 'status');
-    form.append(field('reconnect', 'Ağ dönünce yayına otomatik bağlan', 'checkbox'),
+    form.append(field('reconnect', vision ? 'Ağ geri geldiğinde hemen Ubuntu’ya bağlan' : 'Ağ dönünce yayına otomatik bağlan', 'checkbox'),
         field('screen', 'Zamanlı ekran karartma', 'checkbox'), timings, save, message);
     card.append(name, status, form);
     let dirty = false;
@@ -315,7 +320,7 @@ function createWatcherCard(id) {
             visibleSeconds: Number(inputs.visibleSeconds.value), dimSeconds: Number(inputs.dimSeconds.value) };
         save.disabled = busy = true;
         try {
-            await request('/watcher-settings', { deviceId: id, settings });
+            await request('/' + role + '-settings', { deviceId: id, settings });
             message.textContent = 'Ayarlar Ubuntu’ya kaydedildi.';
             dirty = false;
         } catch (error) {
@@ -326,9 +331,9 @@ function createWatcherCard(id) {
         }
     });
     return { card, sync(device) {
-        name.textContent = device.name;
+        name.textContent = vision ? 'Bağlantı ve ekran' : device.name;
         status.textContent = !device.online ? 'Çevrimdışı · Ayarlar bağlanınca gönderilir.'
-            : !device.supported ? 'Ayar eşitleme için Watcher güncellemesi gerekli.'
+            : !device.supported ? 'Ayar eşitleme için ' + product + ' güncellemesi gerekli.'
             : device.applied ? 'Ayarlar telefonda uygulandı.' : 'Ayarlar telefona gönderiliyor.';
         if (dirty || busy) return;
         for (const [key, value] of Object.entries(device.settings)) {
@@ -347,7 +352,7 @@ function renderWatchers(devices) {
     for (const [id, card] of watcherCards) if (!ids.has(id)) { card.card.remove(); watcherCards.delete(id); }
     for (const device of devices) {
         if (!watcherCards.has(device.id)) {
-            const card = createWatcherCard(device.id);
+            const card = createAutomationCard(device.id, 'watcher');
             watcherCards.set(device.id, card);
             list.append(card.card);
         }
