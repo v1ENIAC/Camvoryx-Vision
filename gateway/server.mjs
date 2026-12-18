@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { reportMailer, reportQueue } from './reports.mjs';
 import { unifiedRoutes } from './unified.mjs';
+import { pcReleaseRoutes } from './pc-release.mjs';
 
 const scrypt = promisify(derive);
 const dbPath = resolve(process.env.CAMVORYX_DB || 'data/camvoryx.sqlite');
@@ -20,6 +21,7 @@ db.exec(`
   PRAGMA journal_mode=WAL;
   PRAGMA foreign_keys=ON;
   CREATE TABLE IF NOT EXISTS account (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, salt BLOB NOT NULL, password BLOB NOT NULL);
+  CREATE TABLE IF NOT EXISTS lan_account (account TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE, secret TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS device (account TEXT REFERENCES account(id), id TEXT, name TEXT NOT NULL, role TEXT NOT NULL,
     token TEXT UNIQUE, PRIMARY KEY (account,id));
   CREATE TABLE IF NOT EXISTS unified_device (account TEXT NOT NULL, device TEXT NOT NULL, slot TEXT NOT NULL,
@@ -32,6 +34,8 @@ db.exec(`
 `);
 
 const accounts = db.prepare('SELECT * FROM account WHERE username=?');
+const ensureLanKey = db.prepare('INSERT OR IGNORE INTO lan_account (account,secret) VALUES (?,?)');
+const getLanKey = db.prepare('SELECT secret FROM lan_account WHERE account=?');
 const authorized = db.prepare('SELECT d.*, a.username FROM device d JOIN account a ON d.account=a.id WHERE d.token=?');
 const devices = db.prepare("SELECT d.id,d.name,d.role,COALESCE(u.slot,d.id) AS slot FROM device d LEFT JOIN unified_device u ON u.account=d.account AND u.device=d.id WHERE d.account=? ORDER BY d.name");
 const pairDevice = db.prepare('INSERT OR REPLACE INTO unified_device VALUES(?,?,?)');
@@ -473,10 +477,19 @@ function handleMessage(socket, msg) {
 }
 
 const handleUnified = unifiedRoutes({ db, dbPath, prefix, auth, requestBody, response });
+const handlePcRelease = pcReleaseRoutes({ dbPath, prefix, response,
+    publicKey: process.env.CAMVORYX_PC_UPDATE_PUBLIC_KEY?.replaceAll('\\n', '\n') });
 const server = createServer(async (req, res) => {
     const pathname = new URL(req.url, 'http://localhost').pathname;
     try {
         if (await handleUnified(req, res, pathname)) return;
+        if (await handlePcRelease(req, res, pathname)) return;
+        if (pathname === prefix + '/lan/key' && req.method === 'POST') {
+            const device = auth(req);
+            if (!device) return response(res, 401, { error: 'Oturum doğrulanamadı.' });
+            ensureLanKey.run(device.account, randomBytes(32).toString('base64url'));
+            return response(res, 200, { key: getLanKey.get(device.account).secret });
+        }
         const asset = panelFiles.get(pathname);
         if (req.method === 'GET' && asset) {
             res.writeHead(200, { 'Content-Type': asset.type, 'Cache-Control': 'no-store',
