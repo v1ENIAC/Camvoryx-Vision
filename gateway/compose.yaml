@@ -9,6 +9,8 @@ services:
     env_file:
       - path: ./reports.env
         required: false
+      - path: ./unified.env
+        required: false
     security_opt: [no-new-privileges:true]
     ports: ["127.0.0.1:18741:18741"]
     volumes: [accounts:/app/data]

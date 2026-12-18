@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { WebSocket, WebSocketServer } from 'ws';
 import { reportMailer, reportQueue } from './reports.mjs';
+import { unifiedRoutes } from './unified.mjs';
 
 const scrypt = promisify(derive);
 const dbPath = resolve(process.env.CAMVORYX_DB || 'data/camvoryx.sqlite');
@@ -21,6 +22,8 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS account (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, salt BLOB NOT NULL, password BLOB NOT NULL);
   CREATE TABLE IF NOT EXISTS device (account TEXT REFERENCES account(id), id TEXT, name TEXT NOT NULL, role TEXT NOT NULL,
     token TEXT UNIQUE, PRIMARY KEY (account,id));
+  CREATE TABLE IF NOT EXISTS unified_device (account TEXT NOT NULL, device TEXT NOT NULL, slot TEXT NOT NULL,
+    PRIMARY KEY (account, device), FOREIGN KEY (account, device) REFERENCES device(account, id) ON DELETE CASCADE);
   CREATE TABLE IF NOT EXISTS diagnostic_sample (account TEXT NOT NULL, device TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (account,device));
   ${Object.values(settingsTables).map(table => `CREATE TABLE IF NOT EXISTS ${table} (account TEXT NOT NULL, device TEXT NOT NULL, version INTEGER NOT NULL,
@@ -30,7 +33,8 @@ db.exec(`
 
 const accounts = db.prepare('SELECT * FROM account WHERE username=?');
 const authorized = db.prepare('SELECT d.*, a.username FROM device d JOIN account a ON d.account=a.id WHERE d.token=?');
-const devices = db.prepare('SELECT id,name,role FROM device WHERE account=? ORDER BY name');
+const devices = db.prepare("SELECT d.id,d.name,d.role,COALESCE(u.slot,d.id) AS slot FROM device d LEFT JOIN unified_device u ON u.account=d.account AND u.device=d.id WHERE d.account=? ORDER BY d.name");
+const pairDevice = db.prepare('INSERT OR REPLACE INTO unified_device VALUES(?,?,?)');
 const automation = Object.fromEntries(Object.entries(settingsTables).map(([role, table]) => [role, {
     read: db.prepare(`SELECT version,payload,edit FROM ${table} WHERE account=? AND device=?`),
     set: db.prepare(`INSERT INTO ${table} VALUES(?,?,1,?,?)
@@ -106,8 +110,11 @@ async function signIn(req, res, create) {
     const id = typeof data.deviceId === 'string' ? data.deviceId : '';
     const role = data.role;
     const name = typeof data.name === 'string' ? data.name.trim().slice(0, 60) : '';
+    const unified = role === 'unified';
+    const watcherId = typeof data.watcherId === 'string' ? data.watcherId : '';
     if (!/^[a-z0-9_.-]{3,32}$/.test(username) || typeof password !== 'string' || password.length < 8 ||
-        password.length > 128 || !uuid.test(id) || !['vision', 'watcher'].includes(role) || !name) {
+        password.length > 128 || !uuid.test(id) || !['vision', 'watcher', 'unified'].includes(role) || !name ||
+        unified && (!uuid.test(watcherId) || watcherId === id)) {
         return response(res, 400, { error: 'Kullanıcı adı 3–32 karakter, şifre 8–128 karakter olmalı.' });
     }
     if (!attemptAllowed(req, username)) return response(res, 429, { error: 'Çok fazla deneme. Biraz sonra tekrar deneyin.' });
@@ -123,14 +130,40 @@ async function signIn(req, res, create) {
         return response(res, 401, { error: 'Kullanıcı adı veya şifre hatalı.' });
     }
     const registered = devices.all(account.id);
-    if (registered.length >= 5 && !registered.some(device => device.id === id)) {
+    const existing = registered.filter(device => device.id === id || unified && device.id === watcherId);
+    const slots = new Set(registered.map(device => device.slot));
+    if (slots.size >= 5 && !existing.length) {
         return response(res, 409, { error: 'Bu hesapta 5 cihaz sınırına ulaşıldı.' });
     }
     const token = randomBytes(32).toString('base64url');
+    if (unified) {
+        if (existing.some(device => device.id === id ? device.role !== 'vision' : device.role !== 'watcher')) {
+            return response(res, 409, { error: 'Cihaz rolleri uyuşmuyor.' });
+        }
+        const watcherToken = randomBytes(32).toString('base64url');
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            put.run(account.id, id, name, 'vision', digest(token));
+            put.run(account.id, watcherId, name, 'watcher', digest(watcherToken));
+            pairDevice.run(account.id, id, id);
+            pairDevice.run(account.id, watcherId, id);
+            db.exec('COMMIT');
+        } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+        }
+        for (const device of [id, watcherId]) byDevice.get(deviceKey(account.id, device))?.terminate();
+        presence(account.id);
+        return response(res, create ? 201 : 200, { username, name, token, watcherToken, deviceId: id, deviceCount: deviceCount(account.id) });
+    }
     put.run(account.id, id, name, role, digest(token));
     byDevice.get(deviceKey(account.id, id))?.terminate();
     presence(account.id);
-    response(res, create ? 201 : 200, { username, name, token, deviceId: id, deviceCount: devices.all(account.id).length });
+    response(res, create ? 201 : 200, { username, name, token, deviceId: id, deviceCount: deviceCount(account.id) });
+}
+
+function deviceCount(account) {
+    return new Set(devices.all(account).map(device => device.slot)).size;
 }
 
 function diagnosticsToken(req) {
@@ -312,7 +345,7 @@ function send(socket, message) {
 function list(account) {
     return devices.all(account).filter(device => device.role === 'vision').map(device => {
         const socket = byDevice.get(deviceKey(account, device.id));
-        return { ...device, ready: socket?.ready === true, battery: socket?.battery ?? null };
+        return { id: device.id, name: device.name, role: device.role, ready: socket?.ready === true, battery: socket?.battery ?? null };
     });
 }
 
@@ -321,7 +354,7 @@ function presence(account) {
     for (const socket of byDevice.values()) {
         if (socket.device.account !== account) continue;
         if (socket.device.role === 'watcher') send(socket, message);
-        else send(socket, { type: 'deviceCount', count: devices.all(account).length });
+        else send(socket, { type: 'deviceCount', count: deviceCount(account) });
     }
 }
 
@@ -439,9 +472,11 @@ function handleMessage(socket, msg) {
     }
 }
 
+const handleUnified = unifiedRoutes({ db, dbPath, prefix, auth, requestBody, response });
 const server = createServer(async (req, res) => {
     const pathname = new URL(req.url, 'http://localhost').pathname;
     try {
+        if (await handleUnified(req, res, pathname)) return;
         const asset = panelFiles.get(pathname);
         if (req.method === 'GET' && asset) {
             res.writeHead(200, { 'Content-Type': asset.type, 'Cache-Control': 'no-store',
